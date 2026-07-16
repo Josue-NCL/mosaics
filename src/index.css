@@ -1,0 +1,31 @@
+html {
+  min-width: 320px;
+  min-height: 100%;
+  background: #0d0f0f;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100%;
+  margin: 0;
+  overflow-x: hidden;
+}
+
+button,
+input,
+select,
+summary {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 2px solid #e2bd72;
+  outline-offset: 2px;
+}
+
+#root {
+  min-height: 100svh;
+}
