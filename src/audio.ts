@@ -1,11 +1,15 @@
 export type SoundName =
   | 'cardPick'
   | 'cardDrop'
+  | 'cardLift'
+  | 'cardLand'
   | 'action'
   | 'reaction'
   | 'score'
+  | 'tick'
   | 'turn'
   | 'join'
+  | 'victory'
   | 'error'
 
 const STORAGE_KEY = 'mosaic-sound-enabled'
@@ -416,6 +420,23 @@ const cuePlayers = {
     scheduleCardBrush(context, destination, startTime, 2200, 1150, 0.07)
     scheduleWoodTap(context, destination, startTime + 0.028, 205, 0.12)
   },
+  cardLift: (context, destination, startTime) => {
+    scheduleCardBrush(context, destination, startTime, 920, 3100, 0.072)
+    scheduleWoodTap(context, destination, startTime + 0.008, 286, 0.075)
+    scheduleCeramicTone(
+      context,
+      destination,
+      startTime + 0.018,
+      724,
+      0.045,
+      0.11,
+    )
+  },
+  cardLand: (context, destination, startTime) => {
+    scheduleCardBrush(context, destination, startTime, 2850, 720, 0.078)
+    scheduleWoodTap(context, destination, startTime + 0.025, 188, 0.14)
+    scheduleWoodTap(context, destination, startTime + 0.052, 132, 0.065)
+  },
   action: (context, destination, startTime) => {
     scheduleWoodTap(context, destination, startTime, 238, 0.09)
     scheduleCeramicTone(
@@ -466,6 +487,17 @@ const cuePlayers = {
       0.34,
     )
   },
+  tick: (context, destination, startTime) => {
+    scheduleWoodTap(context, destination, startTime, 308, 0.045)
+    scheduleCeramicTone(
+      context,
+      destination,
+      startTime + 0.004,
+      812,
+      0.035,
+      0.075,
+    )
+  },
   turn: (context, destination, startTime) => {
     scheduleWoodTap(context, destination, startTime, 226, 0.065)
     scheduleCeramicTone(
@@ -488,6 +520,19 @@ const cuePlayers = {
       0.25,
     )
     scheduleWoodTap(context, destination, startTime + 0.08, 196, 0.055)
+  },
+  victory: (context, destination, startTime) => {
+    ;[392, 494, 587, 740].forEach((frequency, index) => {
+      scheduleCeramicTone(
+        context,
+        destination,
+        startTime + index * 0.075,
+        frequency,
+        0.08 + index * 0.008,
+        0.42 - index * 0.025,
+      )
+    })
+    scheduleCardBrush(context, destination, startTime + 0.12, 900, 4300, 0.05)
   },
   error: (context, destination, startTime) => {
     scheduleWoodTap(context, destination, startTime, 168, 0.13)

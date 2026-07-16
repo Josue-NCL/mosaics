@@ -36,9 +36,19 @@ import {
   VolumeX,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react'
 import './App.css'
 import { getSoundEnabled, playSound, setSoundEnabled, unlockAudio } from './audio'
+import { TableAtmosphere } from './TableAtmosphere'
 import {
   actionNeedsTarget,
   addPlayer,
@@ -82,6 +92,7 @@ import {
 
 type Mutation = (state: GameState) => GameState
 type DragCardData = { kind: 'market' | 'symbol' | 'action' | 'pattern'; card: Card }
+type DropBurstState = { id: number; kind: DragCardData['kind']; x: number; y: number }
 
 const phaseCopy: Record<GameState['step'], string> = {
   action: 'Play 1 Standard Action or continue',
@@ -103,8 +114,11 @@ function App() {
   const [soundOn, setSoundOn] = useState(true)
   const [now, setNow] = useState(Date.now())
   const [celebration, setCelebration] = useState(0)
+  const [turnSweep, setTurnSweep] = useState(0)
+  const [dropBurst, setDropBurst] = useState<DropBurstState | null>(null)
   const roomRef = useRef<RoomSnapshot | null>(null)
   const lastStateRef = useRef<GameState | null>(null)
+  const lastCountdownRef = useRef(0)
   const resolvingRef = useRef(false)
 
   const sensors = useSensors(
@@ -117,6 +131,7 @@ function App() {
   const active = state ? currentPlayer(state) : null
   const isMyTurn = Boolean(state && active?.id === playerId && state.status === 'playing')
   const isHost = Boolean(state && state.hostId === playerId)
+  const countdown = state?.pending ? Math.max(0, Math.ceil((state.pending.deadline - now) / 1000)) : 0
 
   useEffect(() => {
     roomRef.current = room
@@ -165,19 +180,34 @@ function App() {
     if (previous && previous.roomCode === state.roomCode) {
       const oldScore = previous.players.reduce((total, player) => total + player.score, 0)
       const newScore = state.players.reduce((total, player) => total + player.score, 0)
-      if (newScore > oldScore) {
+      if (state.status === 'finished' && previous.status !== 'finished') {
+        playSound('victory')
+        setCelebration((value) => value + 1)
+      } else if (newScore > oldScore) {
         playSound('score')
         setCelebration((value) => value + 1)
       } else if ((state.pending?.reactions.length ?? 0) > (previous.pending?.reactions.length ?? 0)) {
         playSound('reaction')
       } else if (state.turnSerial > previous.turnSerial) {
         playSound('turn')
+        setTurnSweep((value) => value + 1)
       } else if (state.players.length > previous.players.length) {
         playSound('join')
       }
     }
     lastStateRef.current = state
   }, [state])
+
+  useEffect(() => {
+    if (!state?.pending) {
+      lastCountdownRef.current = 0
+      return
+    }
+    if (countdown > 0 && countdown <= 3 && countdown !== lastCountdownRef.current) {
+      playSound('tick')
+    }
+    lastCountdownRef.current = countdown
+  }, [countdown, state?.pending])
 
   const commit = useCallback((mutation: Mutation) => {
     const current = roomRef.current
@@ -349,7 +379,22 @@ function App() {
     const data = event.active.data.current as DragCardData | undefined
     if (!data) return
     setActiveDrag(data)
-    playSound('cardPick')
+    playSound('cardLift')
+  }
+
+  function flashDrop(event: DragEndEvent, kind: DragCardData['kind']) {
+    const rect = event.over?.rect
+    if (!rect) return
+    const burst = {
+      id: Date.now(),
+      kind,
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+    }
+    setDropBurst(burst)
+    window.setTimeout(() => {
+      setDropBurst((current) => current?.id === burst.id ? null : current)
+    }, 900)
   }
 
   function handleDragEnd(event: DragEndEvent) {
@@ -359,18 +404,23 @@ function App() {
     if (!data || !state || saving) return
     if (data.kind === 'market' && dropId === 'hand-drop' && data.card.deck === 'Symbol') {
       commit((current) => takeMarket(current, playerId, data.card.id))
-      playSound('cardDrop')
+      flashDrop(event, data.kind)
+      playSound('cardLand')
     }
     if (data.kind === 'symbol' && dropId === 'convert-drop' && data.card.deck === 'Symbol') {
       toggleConvertCard(data.card.id)
-      playSound('cardDrop')
+      flashDrop(event, data.kind)
+      playSound('cardLand')
     }
     if (data.kind === 'action' && dropId === 'action-drop' && data.card.deck === 'Action') {
+      flashDrop(event, data.kind)
+      playSound('cardLand')
       handleAction(data.card)
     }
     if (data.kind === 'pattern' && dropId === 'score-drop' && data.card.deck === 'Pattern' && me && canScore(me, data.card)) {
       commit((current) => scorePattern(current, playerId, data.card.id))
-      playSound('cardDrop')
+      flashDrop(event, data.kind)
+      playSound('cardLand')
     }
   }
 
@@ -411,12 +461,11 @@ function App() {
   }
 
   const reactionCards = eligibleReactionCards(state, playerId)
-  const countdown = state.pending ? Math.max(0, Math.ceil((state.pending.deadline - now) / 1000)) : 0
   const activePlayer = active ?? currentPlayer(state)
 
   return (
     <DndContext sensors={sensors} onDragStart={handleDragStart} onDragCancel={() => setActiveDrag(null)} onDragEnd={handleDragEnd}>
-      <main className={`mosaic-app phase-${state.step}`}>
+      <main className={`mosaic-app phase-${state.step} ${activeDrag ? `drag-active drag-${activeDrag.kind}` : ''}`}>
         <TopBar
           state={state}
           active={activePlayer}
@@ -455,7 +504,7 @@ function App() {
                 }}
                 onMarketCard={(card) => {
                   commit((current) => takeMarket(current, playerId, card.id))
-                  playSound('cardDrop')
+                  playSound('cardLand')
                 }}
                 onScore={(pattern) => {
                   commit((current) => scorePattern(current, playerId, pattern.id))
@@ -520,12 +569,19 @@ function App() {
 
         {state.status === 'finished' ? <WinnerDialog state={state} onLeave={leaveTable} /> : null}
         {celebration ? <ScoreBurst key={celebration} /> : null}
+        {turnSweep ? <TurnSweep key={turnSweep} isMine={activePlayer.id === playerId} playerName={activePlayer.name} /> : null}
+        {dropBurst ? <DropBurst key={dropBurst.id} burst={dropBurst} /> : null}
         {notice ? <div className="toast" role="status">{notice}</div> : null}
         {saving ? <div className="sync-light" aria-label="Saving game" /> : null}
       </main>
 
       <DragOverlay dropAnimation={{ duration: 180, easing: 'ease-out' }}>
-        {activeDrag ? <DragPreview data={activeDrag} /> : null}
+        {activeDrag ? (
+          <div className={`drag-preview-shell drag-preview-${activeDrag.kind}`}>
+            <span className="drag-preview-aura" />
+            <DragPreview data={activeDrag} />
+          </div>
+        ) : null}
       </DragOverlay>
     </DndContext>
   )
@@ -546,6 +602,7 @@ function LobbyGate(props: {
 }) {
   return (
     <main className="lobby-gate">
+      <TableAtmosphere variant="lobby" />
       <button className="icon-button lobby-sound" onClick={props.onToggleSound} title={props.soundOn ? 'Mute sound' : 'Enable sound'}>
         {props.soundOn ? <Volume2 /> : <VolumeX />}
       </button>
@@ -559,7 +616,10 @@ function LobbyGate(props: {
         </div>
       </section>
       <section className="lobby-panel">
-        <div className="wordmark"><span>M</span><h1>MOSAIC</h1></div>
+        <h1 className="wordmark">
+          <img src="/assets/mosaic-logo.webp" alt="" draggable={false} />
+          <span className="brand-text">MOSAIC</span>
+        </h1>
         <p className="lobby-subtitle">Gather the symbols. Complete the pattern. Change the table.</p>
         <label className="field-label">
           Player name
@@ -602,7 +662,10 @@ function TopBar(props: {
 }) {
   return (
     <header className="topbar">
-      <div className="compact-wordmark"><span>M</span><strong>MOSAIC</strong></div>
+      <div className="compact-wordmark">
+        <img src="/assets/mosaic-logo.webp" alt="" draggable={false} />
+        <span className="brand-text">MOSAIC</span>
+      </div>
       <button className="room-code" onClick={props.onCopy} title="Copy invite link">
         <span>Room</span><strong>{props.state.roomCode}</strong><Copy />
       </button>
@@ -623,6 +686,7 @@ function TopBar(props: {
 function WaitingRoom(props: { state: GameState; me: Player; isHost: boolean; saving: boolean; onCopy: () => void; onStart: () => void }) {
   return (
     <section className="waiting-room">
+      <TableAtmosphere variant="lobby" />
       <div className="waiting-board">
         <div className="waiting-crest"><Users /></div>
         <h2>{props.state.players.length}/4 players at the table</h2>
@@ -695,6 +759,7 @@ function Board(props: {
   const canFinish = props.isMyTurn && props.state.step === 'score' && !props.state.pending
   return (
     <section className="board">
+      <TableAtmosphere />
       <div className="phase-ribbon">
         <div className="phase-steps">
           {(['action', 'convert', 'market', 'score'] as const).map((step, index) => (
@@ -872,8 +937,19 @@ function ReactionBanner(props: {
   const eventName = pending.kind === 'market'
     ? `${actor?.name} chose a Market Symbol`
     : `${actor?.name} played ${pending.action?.title}`
+  const timerStyle = {
+    '--reaction-progress': `${Math.max(0, Math.min(1, props.countdown / 7)) * 360}deg`,
+  } as CSSProperties
   return (
-    <section className={`reaction-banner ${props.cards.length ? 'your-reaction' : ''}`} role="dialog" aria-label="Reaction window">
+    <section
+      className={`reaction-banner ${props.cards.length ? 'your-reaction' : ''}`}
+      role="dialog"
+      aria-label="Reaction window"
+      style={timerStyle}
+    >
+      <div className="reaction-sparks" aria-hidden="true">
+        {Array.from({ length: 12 }, (_, index) => <i style={{ '--i': index } as CSSProperties} key={index} />)}
+      </div>
       <div className="reaction-timer"><Shield /><strong>{props.countdown}</strong></div>
       <div className="reaction-copy"><span>Reaction window</span><strong>{eventName}</strong></div>
       {pending.reactions.map((play) => <div className="reaction-stack-card" key={play.card.id}>{play.card.title}</div>)}
@@ -962,42 +1038,151 @@ function GameLog({ state }: { state: GameState }) {
 }
 
 function SymbolCardView(props: { card: SymbolCard; variant: 'market' | 'hand'; selected?: boolean; disabled?: boolean; onClick?: () => void }) {
+  const slug = props.card.title.toLowerCase()
   return (
     <button
       className={`symbol-card ${props.variant} ${symbolClass[props.card.title]} ${props.selected ? 'selected' : ''}`}
       disabled={props.disabled}
       onClick={props.onClick}
       aria-label={`${props.card.title} Symbol`}
+      style={cardArtStyle(`/assets/cards/symbol-${slug}.webp`)}
     >
-      <span className="card-corner">{symbolGlyph[props.card.title]}</span>
-      <strong>{props.card.title}</strong>
-      <span className="large-symbol">{symbolGlyph[props.card.title]}</span>
-      <i />
+      <span className="symbol-card-halo" aria-hidden="true" />
+      <img
+        className="symbol-illustration"
+        src={`/assets/cards/symbol-art-${slug}.webp`}
+        alt=""
+        draggable={false}
+      />
     </button>
   )
 }
 
 function PatternCardView(props: { card: PatternCard; ready: boolean; disabled: boolean; onClick?: () => void }) {
+  const compactTitle = props.card.title.length >= 9
   return (
-    <button className={`pattern-card ${props.ready ? 'ready' : ''}`} disabled={props.disabled} onClick={props.onClick}>
-      <div className="pattern-top"><span>{props.card.id}</span><strong>{props.card.points}</strong></div>
-      <h3>{props.card.title}</h3>
-      <p>{props.card.requirement}</p>
-      <div className="pattern-footer"><span>{props.card.kind}</span>{props.ready ? <em><Sparkles /> Ready</em> : null}</div>
+    <button
+      className={`pattern-card pattern-${props.card.kind.toLowerCase()} ${compactTitle ? 'compact-title' : ''} ${props.ready ? 'ready' : ''}`}
+      disabled={props.disabled}
+      onClick={props.onClick}
+      aria-label={`${props.card.title}, ${props.card.points} points. ${props.card.requirement}`}
+      style={cardArtStyle('/assets/cards/pattern-base.webp')}
+    >
+      <span className="pattern-id">{props.card.id}</span>
+      <div className="pattern-title">
+        <small>{patternKindLabel[props.card.kind]}</small>
+        <h3>{props.card.title}</h3>
+      </div>
+      <PatternMotif card={props.card} />
+      <p className="pattern-requirement">{props.card.requirement}</p>
+      <div className="pattern-score-plaque">
+        <strong>+{props.card.points}</strong>
+        <small>points</small>
+      </div>
+      {props.ready ? <span className="pattern-ready-badge"><Sparkles /> Ready</span> : null}
     </button>
   )
 }
 
 function ActionCardView({ card, playable, onClick }: { card: ActionCard; playable: boolean; onClick?: () => void }) {
   const reaction = card.kind === 'Reaction'
-  const wild = card.title === 'WILD SYMBOL'
+  const specificArt = actionArt[card.title]
+  const reactionSpecific = reaction && card.title === 'WAIT!'
+  const generatedIllustration = actionIllustration[card.title]
+  const genericFrame = reaction
+    ? '/assets/cards/reaction-generic.webp'
+    : '/assets/cards/action-generic.webp'
+  const art = reactionSpecific
+    ? '/assets/cards/reaction-wait.webp'
+    : specificArt ?? genericFrame
+  const showGeneratedArtwork = Boolean(generatedIllustration) && !specificArt && !reactionSpecific
   return (
-    <button className={`action-card ${reaction ? 'reaction' : ''} ${wild ? 'wild' : ''} ${playable ? 'playable' : ''}`} onClick={onClick}>
-      <span>{reaction ? <Shield /> : wild ? <Sparkles /> : <Swords />}</span>
-      <strong>{card.title}</strong>
-      <small>{wild ? 'Held for scoring' : card.kind}</small>
+    <button
+      className={`action-card ${reaction ? 'reaction' : ''} ${playable ? 'playable' : ''} ${specificArt || reactionSpecific ? 'specific-art' : 'generated-art'}`}
+      onClick={onClick}
+      aria-label={`${card.title}. ${card.text}`}
+      style={cardArtStyle(art)}
+    >
+      {showGeneratedArtwork ? (
+        <div className="action-live-art" aria-hidden="true">
+          <small>{reaction ? 'Reaction' : 'Action'}</small>
+          <strong>{card.title}</strong>
+          <img src={generatedIllustration} alt="" draggable={false} />
+        </div>
+      ) : null}
+      <p className="action-rules">{card.text}</p>
     </button>
   )
+}
+
+const patternKindLabel: Record<PatternCard['kind'], string> = {
+  Collection: 'Symbol Pattern',
+  Action: 'Action Pattern',
+  Reaction: 'Reaction Pattern',
+  Hybrid: 'Hybrid Pattern',
+}
+
+const actionArt: Partial<Record<ActionCard['title'], string>> = {
+  STEAL: '/assets/cards/action-steal.webp',
+  SWAP: '/assets/cards/action-swap.webp',
+  PEEK: '/assets/cards/action-peek.webp',
+  'MARKET REFRESH': '/assets/cards/action-market-refresh.webp',
+  ALLIANCE: '/assets/cards/action-alliance.webp',
+}
+
+const actionIllustration: Partial<Record<ActionCard['title'], string>> = {
+  'WILD SYMBOL': '/assets/cards/action-wild-symbol-art.webp',
+  'DOUBLE PICK': '/assets/cards/action-double-pick-art.webp',
+  'MINE!': '/assets/cards/reaction-mine-art.webp',
+  PROTECTED: '/assets/cards/reaction-protected-art.webp',
+  REVERSE: '/assets/cards/reaction-reverse-art.webp',
+}
+
+const patternSymbolMotifs: Partial<Record<string, SymbolName[]>> = {
+  P01: ['Wave', 'Wave', 'Wave'],
+  P02: ['Wave', 'Leaf', 'Moon'],
+  P03: ['Wave', 'Leaf', 'Moon', 'Flame', 'Sun'],
+  P04: ['Sun', 'Sun', 'Sun', 'Sun'],
+  P05: ['Leaf', 'Leaf', 'Wave', 'Moon', 'Flame'],
+}
+
+const patternIllustration: Partial<Record<string, string>> = {
+  P06: '/assets/cards/pattern-p06-saboteur.webp',
+  P07: '/assets/cards/pattern-p07-tactician.webp',
+  P08: '/assets/cards/pattern-p08-market-master.webp',
+  P09: '/assets/cards/pattern-p09-not-today.webp',
+  P10: '/assets/cards/pattern-p10-interruption.webp',
+  P11: '/assets/cards/pattern-p11-opportunist.webp',
+  P12: '/assets/cards/pattern-p12-friendly-trade.webp',
+}
+
+function PatternMotif({ card }: { card: PatternCard }) {
+  const motif = patternSymbolMotifs[card.id]
+  if (motif) {
+    return (
+      <div className={`pattern-motif symbol-pattern motif-${motif.length}`} aria-hidden="true">
+        {motif.map((symbol, index) => (
+          <img
+            src={`/assets/cards/symbol-art-${symbol.toLowerCase()}.webp`}
+            alt=""
+            draggable={false}
+            key={`${symbol}-${index}`}
+          />
+        ))}
+      </div>
+    )
+  }
+
+  const illustration = patternIllustration[card.id]
+  return (
+    <div className="pattern-motif illustrated-pattern" aria-hidden="true">
+      {illustration ? <img src={illustration} alt="" draggable={false} /> : null}
+    </div>
+  )
+}
+
+function cardArtStyle(path: string) {
+  return { '--card-art': `url("${path}")` } as CSSProperties
 }
 
 function SectionLabel({ title, detail }: { title: string; detail?: string }) {
@@ -1007,15 +1192,39 @@ function SectionLabel({ title, detail }: { title: string; detail?: string }) {
 function DraggableCard(props: { id: string; data: DragCardData; disabled: boolean; children: ReactNode }) {
   const draggable = useDraggable({ id: props.id, data: props.data, disabled: props.disabled })
   const style: CSSProperties = { transform: CSS.Translate.toString(draggable.transform) }
+
+  function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    if (props.disabled || event.pointerType === 'touch') return
+    const rect = event.currentTarget.getBoundingClientRect()
+    const x = (event.clientX - rect.left) / rect.width
+    const y = (event.clientY - rect.top) / rect.height
+    event.currentTarget.style.setProperty('--card-rx', `${(0.5 - y) * 10}deg`)
+    event.currentTarget.style.setProperty('--card-ry', `${(x - 0.5) * 12}deg`)
+    event.currentTarget.style.setProperty('--glare-x', `${x * 100}%`)
+    event.currentTarget.style.setProperty('--glare-y', `${y * 100}%`)
+  }
+
+  function resetTilt(event: ReactPointerEvent<HTMLDivElement>) {
+    event.currentTarget.style.setProperty('--card-rx', '0deg')
+    event.currentTarget.style.setProperty('--card-ry', '0deg')
+    event.currentTarget.style.setProperty('--glare-x', '50%')
+    event.currentTarget.style.setProperty('--glare-y', '50%')
+  }
+
   return (
     <div
       ref={draggable.setNodeRef}
       style={style}
       className={`draggable-card ${draggable.isDragging ? 'dragging' : ''} ${props.disabled ? 'drag-disabled' : ''}`}
+      onPointerMove={handlePointerMove}
+      onPointerLeave={resetTilt}
       {...draggable.listeners}
       {...draggable.attributes}
     >
-      {props.children}
+      <div className="card-tilt">
+        {props.children}
+        <span className="card-glare" aria-hidden="true" />
+      </div>
     </div>
   )
 }
@@ -1032,7 +1241,30 @@ function DragPreview({ data }: { data: DragCardData }) {
 }
 
 function ScoreBurst() {
-  return <div className="score-burst" aria-hidden="true">{Array.from({ length: 18 }, (_, index) => <i style={{ '--i': index } as CSSProperties} key={index} />)}</div>
+  return (
+    <div className="score-burst" aria-hidden="true">
+      <span />
+      {Array.from({ length: 30 }, (_, index) => <i style={{ '--i': index } as CSSProperties} key={index} />)}
+    </div>
+  )
+}
+
+function TurnSweep({ isMine, playerName }: { isMine: boolean; playerName: string }) {
+  return (
+    <div className={`turn-sweep ${isMine ? 'mine' : ''}`} aria-live="polite">
+      <span>{isMine ? 'Your turn' : `${playerName}'s turn`}</span>
+    </div>
+  )
+}
+
+function DropBurst({ burst }: { burst: DropBurstState }) {
+  const style = { left: burst.x, top: burst.y } as CSSProperties
+  return (
+    <div className={`drop-burst drop-${burst.kind}`} style={style} aria-hidden="true">
+      <span />
+      {Array.from({ length: 14 }, (_, index) => <i style={{ '--i': index } as CSSProperties} key={index} />)}
+    </div>
+  )
 }
 
 function identityKey(code: string) {
