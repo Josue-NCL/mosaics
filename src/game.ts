@@ -29,10 +29,13 @@ export type ActionCard = {
   text: string
 }
 export type Card = SymbolCard | PatternCard | ActionCard
+export type RoundLimit = 6 | 8 | 10 | null
 
 export type Player = {
   id: string
   name: string
+  isBot?: boolean
+  botOriginalName?: string
   score: number
   symbols: SymbolCard[]
   actions: ActionCard[]
@@ -65,12 +68,16 @@ export type PendingEvent = {
   deadline: number
 }
 
+export type ActionResolution = {
+  kind: 'success' | 'cancelled' | 'blocked' | 'reversed'
+  reaction?: ReactionPlay
+}
+
 export type TradeProposal = {
   id: string
   proposerId: string
   recipientId: string
-  giveCardId: string
-  requestedSymbol: SymbolName
+  offeredCard: SymbolCard
 }
 
 export type Alliance = {
@@ -82,8 +89,19 @@ export type Alliance = {
 }
 
 export type PeekView = {
+  id: string
   viewerId: string
   targetId: string
+}
+
+export type SwapDecision = {
+  id: string
+  kind: 'swap'
+  actorId: string
+  targetId: string
+  action: ActionCard
+  offeredCard: SymbolCard
+  deadline: number
 }
 
 export type GameState = {
@@ -100,10 +118,12 @@ export type GameState = {
   currentPlayer: number
   firstMove: number
   round: number
+  roundLimit: RoundLimit
   turnSerial: number
   step: 'action' | 'convert' | 'market' | 'score'
   picksRemaining: number
   pending: PendingEvent | null
+  pendingDecision: SwapDecision | null
   alliances: Alliance[]
   peekViews: PeekView[]
   endTriggered: boolean
@@ -113,6 +133,7 @@ export type GameState = {
 }
 
 export const REACTION_WINDOW_MS = 6500
+export const SWAP_DECISION_MS = 12_000
 export const symbols: SymbolName[] = ['Wave', 'Leaf', 'Moon', 'Flame', 'Sun']
 
 export const symbolGlyph: Record<SymbolName, string> = {
@@ -133,7 +154,7 @@ export const symbolClass: Record<SymbolName, string> = {
 
 const actionSpecs: Array<[ActionName, number, 'Standard' | 'Reaction', string]> = [
   ['STEAL', 3, 'Standard', 'Take 1 random Symbol Card from another player.'],
-  ['SWAP', 2, 'Standard', 'Choose both Symbols to exchange with another player.'],
+  ['SWAP', 2, 'Standard', 'Offer 1 Symbol to another player. They choose the Symbol returned.'],
   ['PEEK', 1, 'Standard', "Look at another player's Symbol and Action cards."],
   ['MARKET REFRESH', 2, 'Standard', 'Discard the Market and reveal 5 new Symbols.'],
   ['WILD SYMBOL', 2, 'Standard', 'Hold this card. It counts as any Symbol when scoring.'],
@@ -155,9 +176,9 @@ export const patternCards: PatternCard[] = [
   { id: 'P07', deck: 'Pattern', title: 'Tactician', kind: 'Action', requirement: 'Successfully play 2 Standard Actions.', points: 5 },
   { id: 'P08', deck: 'Pattern', title: 'Market Master', kind: 'Action', requirement: 'Resolve MARKET REFRESH or DOUBLE PICK.', points: 5 },
   { id: 'P09', deck: 'Pattern', title: 'Not Today', kind: 'Reaction', requirement: 'Successfully resolve 1 Reaction.', points: 5 },
-  { id: 'P10', deck: 'Pattern', title: 'Interruption', kind: 'Reaction', requirement: 'Cancel, block, reverse, or steal using a Reaction.', points: 6 },
-  { id: 'P11', deck: 'Pattern', title: 'Opportunist', kind: 'Hybrid', requirement: 'Collect 3 matching Symbols and resolve 1 Action.', points: 7 },
-  { id: 'P12', deck: 'Pattern', title: 'Friendly Trade', kind: 'Hybrid', requirement: 'Score a Collection Pattern while Allied.', points: 7 },
+  { id: 'P10', deck: 'Pattern', title: 'Interruption', kind: 'Reaction', requirement: 'Successfully resolve 2 Reactions.', points: 6 },
+  { id: 'P11', deck: 'Pattern', title: 'Opportunist', kind: 'Hybrid', requirement: 'Collect 3 matching Symbols and resolve 1 Standard or Reaction Action.', points: 7 },
+  { id: 'P12', deck: 'Pattern', title: 'Friendly Trade', kind: 'Hybrid', requirement: 'Complete an Alliance trade, then score a Collection Pattern during that Alliance.', points: 7 },
 ]
 
 export function buildDecks() {
@@ -204,10 +225,12 @@ export function createLobby(playerName: string): { state: GameState; playerId: s
       currentPlayer: 0,
       firstMove: 0,
       round: 1,
+      roundLimit: null,
       turnSerial: 1,
       step: 'action',
       picksRemaining: 1,
       pending: null,
+      pendingDecision: null,
       alliances: [],
       peekViews: [],
       endTriggered: false,
@@ -228,6 +251,77 @@ export function addPlayer(state: GameState, name: string): { state: GameState; p
       players: [...state.players, newPlayer(playerId, playerName)],
       log: addLog(state, `${playerName} joined the table.`),
     },
+  }
+}
+
+const botNames = ['Iris', 'Atlas', 'Nova', 'Echo', 'Lyra', 'Orion']
+
+export function addBot(state: GameState, name?: string): GameState {
+  if (state.players.length >= 4 || state.status !== 'lobby') return state
+  const usedNames = new Set(state.players.map((player) => player.name))
+  const botName = cleanName(name ?? botNames.find((candidate) => !usedNames.has(candidate)) ?? `Mosaic AI ${state.players.length}`)
+  const bot = { ...newPlayer(`bot-${crypto.randomUUID()}`, botName), isBot: true }
+  return {
+    ...state,
+    players: [...state.players, bot],
+    log: addLog(state, `${botName} joined as a test bot.`),
+  }
+}
+
+export function removeBot(state: GameState, playerId: string): GameState {
+  const bot = state.players.find((player) => player.id === playerId && player.isBot)
+  if (!bot || state.status !== 'lobby') return state
+  return {
+    ...state,
+    players: state.players.filter((player) => player.id !== playerId),
+    log: addLog(state, `${bot.name} left the test table.`),
+  }
+}
+
+export function setRoundLimit(state: GameState, playerId: string, roundLimit: RoundLimit): GameState {
+  if (
+    state.status !== 'lobby' ||
+    state.hostId !== playerId ||
+    ![null, 6, 8, 10].includes(roundLimit)
+  ) return state
+  return {
+    ...state,
+    roundLimit,
+    log: addLog(state, roundLimit ? `The game will last ${roundLimit} rounds.` : 'The table has no round limit.'),
+  }
+}
+
+export function replacePlayersWithBots(state: GameState, playerIds: string[]): GameState {
+  const replacements = new Set(playerIds)
+  if (state.status !== 'playing' || replacements.size === 0) return state
+  let changed = false
+  const players = state.players.map((player) => {
+    if (!replacements.has(player.id) || player.isBot) return player
+    changed = true
+    return {
+      ...player,
+      name: `${player.name} AI`.slice(0, 20),
+      isBot: true,
+      botOriginalName: player.name,
+    }
+  })
+  if (!changed) return state
+  return {
+    ...state,
+    players,
+    log: addLog(state, 'Disconnected seats are now controlled by bots.'),
+  }
+}
+
+export function reclaimBotSeat(state: GameState, playerId: string): GameState {
+  const player = state.players.find((candidate) => candidate.id === playerId)
+  if (!player?.isBot || !player.botOriginalName) return state
+  return {
+    ...state,
+    players: state.players.map((candidate) => candidate.id === playerId
+      ? { ...candidate, name: player.botOriginalName!, isBot: false, botOriginalName: undefined }
+      : candidate),
+    log: addLog(state, `${player.botOriginalName} returned and reclaimed their seat.`),
   }
 }
 
@@ -254,10 +348,12 @@ export function startGame(state: GameState): GameState {
     currentPlayer: 0,
     firstMove: 0,
     round: 1,
+    roundLimit: state.roundLimit,
     turnSerial: 1,
     step: 'action',
     picksRemaining: 1,
     pending: null,
+    pendingDecision: null,
     alliances: [],
     peekViews: [],
     endTriggered: false,
@@ -287,6 +383,7 @@ export function beginAction(
   if (
     state.status !== 'playing' ||
     state.pending ||
+    state.pendingDecision ||
     state.step !== 'action' ||
     player?.id !== playerId ||
     !action ||
@@ -317,7 +414,7 @@ export function beginAction(
 }
 
 export function advanceStep(state: GameState, playerId?: string): GameState {
-  if (state.pending || state.status !== 'playing') return state
+  if (state.pending || state.pendingDecision || state.status !== 'playing') return state
   const player = currentPlayer(state)
   if (playerId && player.id !== playerId) return state
   if (state.step === 'action') return { ...state, step: 'convert' }
@@ -329,7 +426,7 @@ export function advanceStep(state: GameState, playerId?: string): GameState {
 
 export function convertSymbols(state: GameState, playerId: string, cardIds: string[]): GameState {
   const player = currentPlayer(state)
-  if (state.pending || state.step !== 'convert' || player?.id !== playerId || new Set(cardIds).size !== 2) return state
+  if (state.pending || state.pendingDecision || state.step !== 'convert' || player?.id !== playerId || new Set(cardIds).size !== 2) return state
   const chosen = player.symbols.filter((card) => cardIds.includes(card.id))
   if (chosen.length !== 2) return state
   const drawn = drawActions(state, 1)
@@ -353,6 +450,7 @@ export function takeMarket(state: GameState, playerId: string, cardId: string, n
   if (
     state.status !== 'playing' ||
     state.pending ||
+    state.pendingDecision ||
     state.step !== 'market' ||
     player?.id !== playerId ||
     !state.market.some((card) => card.id === cardId)
@@ -390,7 +488,9 @@ export function eligibleReactionCards(state: GameState, playerId: string): Actio
   const targetId = pending.options.targetId
   const targetable = pending.action && ['STEAL', 'SWAP', 'PEEK'].includes(pending.action.title)
   if (targetId === playerId && targetable) {
-    cards.push(...player.actions.filter((card) => card.title === 'PROTECTED' || card.title === 'REVERSE'))
+    cards.push(...player.actions.filter((card) =>
+      card.title === 'PROTECTED' || (card.title === 'REVERSE' && pending.action?.title !== 'SWAP'),
+    ))
   }
   return cards
 }
@@ -424,17 +524,70 @@ export function passReaction(state: GameState, playerId: string, now = Date.now(
 export function resolvePending(state: GameState, now = Date.now(), force = false): GameState {
   const pending = state.pending
   if (!pending || (!force && now < pending.deadline && eligibleResponderIds(state).length > 0)) return state
-  return pending.kind === 'market' ? resolveMarketEvent(state, pending) : resolveActionEvent(state, pending)
+  return pending.kind === 'market' ? resolveMarketEvent(state, pending) : resolveActionEvent(state, pending, now)
 }
 
 export function canScore(player: Player, pattern: Card) {
   return pattern.deck === 'Pattern' && Boolean(patternPayment(player, pattern))
 }
 
+export function hasPlayableAction(state: GameState, player = currentPlayer(state)) {
+  return player.actions.some((action) => {
+    if (action.kind !== 'Standard' || action.title === 'WILD SYMBOL') return false
+    if (!actionNeedsTarget(action)) return true
+    if (action.title === 'STEAL') {
+      return state.players.some((target) => target.id !== player.id && target.symbols.length > 0)
+    }
+    if (action.title === 'SWAP') {
+      return player.symbols.length > 0 && state.players.some((target) => target.id !== player.id && target.symbols.length > 0)
+    }
+    if (action.title === 'ALLIANCE') {
+      if (allianceForPlayer(state, player.id)) return false
+      return state.players.some((target) => target.id !== player.id && !allianceForPlayer(state, target.id))
+    }
+    return state.players.some((target) => target.id !== player.id)
+  })
+}
+
+export function canConvertSymbols(state: GameState, player = currentPlayer(state)) {
+  return player.symbols.length >= 2 && state.actionDeck.length + state.actionDiscard.length > 0
+}
+
+export function hasScorablePattern(player: Player) {
+  return player.patterns.some((pattern) => canScore(player, pattern))
+}
+
+export function autoAdvanceTurn(state: GameState): GameState {
+  if (state.status !== 'playing' || state.pending || state.pendingDecision) return state
+  let next = state
+
+  for (let pass = 0; pass < 4; pass += 1) {
+    const player = currentPlayer(next)
+    if (next.step === 'action' && !hasPlayableAction(next, player)) {
+      next = { ...next, step: 'convert' }
+      continue
+    }
+    if (next.step === 'convert' && !canConvertSymbols(next, player)) {
+      next = { ...next, step: 'market' }
+      continue
+    }
+    if (next.step === 'market' && (next.picksRemaining <= 0 || next.market.length === 0)) {
+      next = { ...next, step: 'score', picksRemaining: 0 }
+      continue
+    }
+    if (next.step === 'score' && !hasScorablePattern(player)) {
+      return endTurn(next)
+    }
+    break
+  }
+
+  return next
+}
+
 export function scorePattern(state: GameState, playerId: string, patternId: string): GameState {
   const player = currentPlayer(state)
   const pattern = player?.patterns.find((card) => card.id === patternId)
-  if (state.pending || state.step !== 'score' || player?.id !== playerId || !pattern) return state
+  if (state.pending || state.pendingDecision || state.step !== 'score' || player?.id !== playerId || !pattern) return state
   const payment = patternPayment(player, pattern)
   if (!payment) return state
 
@@ -463,7 +616,7 @@ export function scorePattern(state: GameState, playerId: string, patternId: stri
     const partnerId = alliance.ownerId === playerId ? alliance.partnerId : alliance.ownerId
     players = players.map((candidate) => {
       if (candidate.id === playerId) {
-        const milestones = pattern.kind === 'Collection' && !candidate.milestones.includes('FRIENDLY_TRADE')
+        const milestones = pattern.kind === 'Collection' && alliance.tradeUsed && !candidate.milestones.includes('FRIENDLY_TRADE')
           ? [...candidate.milestones, 'FRIENDLY_TRADE' as const]
           : candidate.milestones
         return { ...candidate, score: candidate.score + 1, milestones }
@@ -488,29 +641,30 @@ export function scorePattern(state: GameState, playerId: string, patternId: stri
 export function offerTrade(
   state: GameState,
   playerId: string,
-  giveCardId: string,
-  requestedSymbol: SymbolName,
+  cardId: string,
 ): GameState {
-  if (state.status !== 'playing' || state.pending) return state
+  if (state.status !== 'playing' || state.pending || state.pendingDecision) return state
   const alliance = state.alliances.find((item) => allianceHasPlayer(item, playerId))
   const player = state.players.find((candidate) => candidate.id === playerId)
-  if (!alliance || alliance.tradeUsed || alliance.proposal || !player?.symbols.some((card) => card.id === giveCardId)) return state
+  const offeredCard = player?.symbols.find((card) => card.id === cardId)
+  if (!alliance || alliance.tradeUsed || alliance.proposal || !player || !offeredCard) return state
   const recipientId = alliance.ownerId === playerId ? alliance.partnerId : alliance.ownerId
   const proposal: TradeProposal = {
     id: crypto.randomUUID(),
     proposerId: playerId,
     recipientId,
-    giveCardId,
-    requestedSymbol,
+    offeredCard,
   }
   return {
     ...state,
+    players: updatePlayer(state, playerId, { symbols: player.symbols.filter((card) => card.id !== cardId) }),
     alliances: state.alliances.map((item) => (item.id === alliance.id ? { ...item, proposal } : item)),
-    log: addLog(state, `${player.name} proposed an Alliance trade.`),
+    log: addLog(state, `${player.name} offered ${offeredCard.title} in an Alliance trade.`),
   }
 }
 
 export function respondToTrade(state: GameState, playerId: string, responseCardId?: string): GameState {
+  if (state.status !== 'playing' || state.pending || state.pendingDecision) return state
   const alliance = state.alliances.find((item) => item.proposal?.recipientId === playerId)
   const proposal = alliance?.proposal
   if (!alliance || !proposal) return state
@@ -521,20 +675,20 @@ export function respondToTrade(state: GameState, playerId: string, responseCardI
   if (!responseCardId) {
     return {
       ...state,
+      players: updatePlayer(state, proposer.id, { symbols: [...proposer.symbols, proposal.offeredCard] }),
       alliances: state.alliances.map((item) => (item.id === alliance.id ? { ...item, proposal: undefined } : item)),
       log: addLog(state, `${recipient.name} declined the Alliance trade.`),
     }
   }
 
-  const offered = proposer.symbols.find((card) => card.id === proposal.giveCardId)
   const response = recipient.symbols.find((card) => card.id === responseCardId)
-  if (!offered || !response) return state
+  if (!response) return state
   const players = state.players.map((player) => {
     if (player.id === proposer.id) {
-      return { ...player, symbols: [...player.symbols.filter((card) => card.id !== offered.id), response] }
+      return { ...player, symbols: [...player.symbols, response] }
     }
     if (player.id === recipient.id) {
-      return { ...player, symbols: [...player.symbols.filter((card) => card.id !== response.id), offered] }
+      return { ...player, symbols: [...player.symbols.filter((card) => card.id !== response.id), proposal.offeredCard] }
     }
     return player
   })
@@ -548,42 +702,111 @@ export function respondToTrade(state: GameState, playerId: string, responseCardI
   }
 }
 
+export function cancelTrade(state: GameState, playerId: string): GameState {
+  if (state.status !== 'playing' || state.pending || state.pendingDecision) return state
+  const alliance = state.alliances.find((item) => item.proposal?.proposerId === playerId)
+  const proposal = alliance?.proposal
+  const proposer = state.players.find((player) => player.id === playerId)
+  if (!alliance || !proposal || !proposer) return state
+  return {
+    ...state,
+    players: updatePlayer(state, playerId, { symbols: [...proposer.symbols, proposal.offeredCard] }),
+    alliances: state.alliances.map((item) => (item.id === alliance.id ? { ...item, proposal: undefined } : item)),
+    log: addLog(state, `${proposer.name} cancelled the Alliance trade.`),
+  }
+}
+
 export function allianceForPlayer(state: GameState, playerId: string) {
   return state.alliances.find((alliance) => allianceHasPlayer(alliance, playerId))
 }
 
+export function respondToSwap(state: GameState, playerId: string, responseCardId: string): GameState {
+  const decision = state.pendingDecision
+  const actor = state.players.find((player) => player.id === decision?.actorId)
+  const target = state.players.find((player) => player.id === playerId)
+  const response = target?.symbols.find((card) => card.id === responseCardId)
+  if (
+    state.status !== 'playing' ||
+    state.pending ||
+    !decision ||
+    decision.targetId !== playerId ||
+    !actor ||
+    !target ||
+    !response
+  ) return state
+
+  const players = state.players.map((player) => {
+    if (player.id === actor.id) {
+      return { ...player, symbols: [...player.symbols, response], proofs: [...player.proofs, decision.action] }
+    }
+    if (player.id === target.id) {
+      return { ...player, symbols: [...player.symbols.filter((card) => card.id !== response.id), decision.offeredCard] }
+    }
+    return player
+  })
+  return {
+    ...state,
+    players,
+    pendingDecision: null,
+    step: 'convert',
+    log: addLog(state, `${actor.name} and ${target.name} completed their SWAP.`),
+  }
+}
+
+export function resolveSwapDecision(state: GameState, now = Date.now(), force = false): GameState {
+  const decision = state.pendingDecision
+  if (!decision || (!force && now < decision.deadline)) return state
+  const target = state.players.find((player) => player.id === decision.targetId)
+  const response = target && bestExchangeCard(target, decision.offeredCard)
+  if (target && response) return respondToSwap(state, target.id, response.id)
+
+  const actor = state.players.find((player) => player.id === decision.actorId)
+  return {
+    ...state,
+    players: actor
+      ? updatePlayer(state, actor.id, { symbols: [...actor.symbols, decision.offeredCard] })
+      : state.players,
+    actionDiscard: [...state.actionDiscard, decision.action],
+    pendingDecision: null,
+    step: 'convert',
+    log: addLog(state, 'SWAP ended because no return Symbol was available.'),
+  }
+}
+
 export function endTurn(state: GameState): GameState {
-  if (state.pending || state.status !== 'playing') return state
+  if (state.pending || state.pendingDecision || state.status !== 'playing') return state
   const endingPlayer = currentPlayer(state)
   const nextIndex = (state.currentPlayer + 1) % state.players.length
   const roundEnded = nextIndex === state.firstMove
   const nextFirstMove = roundEnded ? (state.firstMove + 1) % state.players.length : state.firstMove
   const actualNextIndex = roundEnded ? nextFirstMove : nextIndex
   const nextPlayer = state.players[actualNextIndex]
-  const alliances = state.alliances.filter((alliance) => alliance.ownerId !== nextPlayer.id)
   const peekViews = state.peekViews.filter((view) => view.viewerId !== endingPlayer.id)
+  let next = removeAlliances(state, (alliance) => alliance.ownerId === nextPlayer.id)
+  next = { ...next, peekViews }
+  const roundLimitReached = roundEnded && state.roundLimit !== null && state.round >= state.roundLimit
 
-  if (roundEnded && state.endTriggered) {
-    const winnerIds = calculateWinners(state.players)
-    const winnerNames = state.players.filter((player) => winnerIds.includes(player.id)).map((player) => player.name).join(' and ')
+  if (roundEnded && (state.endTriggered || roundLimitReached)) {
+    next = removeAlliances(next, () => true)
+    const winnerIds = calculateWinners(next.players)
+    const winnerNames = next.players.filter((player) => winnerIds.includes(player.id)).map((player) => player.name).join(' and ')
+    const endReason = roundLimitReached ? `The ${state.round}-round limit was reached.` : state.endReason
     return {
-      ...state,
+      ...next,
       status: 'finished',
-      alliances,
-      peekViews,
+      endTriggered: true,
+      endReason,
       winnerIds,
-      log: addLog(state, `${state.endReason ?? 'An end condition was reached'} ${winnerNames} won the game.`),
+      log: addLog(next, `${endReason ?? 'An end condition was reached'} ${winnerNames} won the game.`),
     }
   }
 
-  let next: GameState = {
-    ...state,
+  next = {
+    ...next,
     currentPlayer: actualNextIndex,
     turnSerial: state.turnSerial + 1,
     step: 'action',
     picksRemaining: 1,
-    alliances,
-    peekViews,
   }
 
   if (roundEnded) {
@@ -625,28 +848,35 @@ export function calculateWinners(players: Player[]) {
     .map((player) => player.id)
 }
 
-function resolveActionEvent(state: GameState, pending: PendingEvent): GameState {
+function resolveActionEvent(state: GameState, pending: PendingEvent, now: number): GameState {
   const action = pending.action
   if (!action) return { ...state, pending: null, step: 'convert' }
   const active = resolveStack(pending)
-  const originalActive = active[0]
-  const effectiveReactions = pending.reactions.filter((_, index) => active[index + 1])
-  const protectedPlay = effectiveReactions.find((play) => play.card.title === 'PROTECTED')
-  const reversed = effectiveReactions.some((play) => play.card.title === 'REVERSE')
-  const blocked = !originalActive || Boolean(protectedPlay)
+  const resolution = getActionResolution(pending)
+  const reversed = resolution.kind === 'reversed'
+  const blocked = resolution.kind === 'cancelled' || resolution.kind === 'blocked'
 
   let next = awardReactionProofs(state, pending, active)
   let succeeded = false
   let effectLog = blocked ? `${action.title} was cancelled.` : ''
   if (!blocked) {
-    const resolved = applyActionEffect(next, pending, reversed)
+    const resolved = applyActionEffect(next, pending, reversed, now)
     next = resolved.state
     succeeded = resolved.succeeded
     effectLog = resolved.log
   }
 
+  if (succeeded && next.pendingDecision) {
+    return {
+      ...next,
+      pending: null,
+      step: 'action',
+      log: addLog(next, effectLog),
+    }
+  }
+
   const actor = next.players.find((player) => player.id === pending.actorId)
-  if (succeeded && actor) {
+  if (succeeded && actor && !reversed) {
     next = { ...next, players: updatePlayer(next, actor.id, { proofs: [...actor.proofs, action] }) }
   } else {
     next = { ...next, actionDiscard: [...next.actionDiscard, action] }
@@ -687,7 +917,7 @@ function resolveMarketEvent(state: GameState, pending: PendingEvent): GameState 
   return markEndCondition(next)
 }
 
-function applyActionEffect(state: GameState, pending: PendingEvent, reversed: boolean) {
+function applyActionEffect(state: GameState, pending: PendingEvent, reversed: boolean, now: number) {
   const action = pending.action!
   const actor = state.players.find((player) => player.id === pending.actorId)!
   const target = state.players.find((player) => player.id === pending.options.targetId)
@@ -716,21 +946,40 @@ function applyActionEffect(state: GameState, pending: PendingEvent, reversed: bo
 
   if (action.title === 'SWAP') {
     const actorCard = actor.symbols.find((card) => card.id === pending.options.actorSymbolId)
-    const targetCard = target.symbols.find((card) => card.id === pending.options.targetSymbolId)
-    if (!actorCard || !targetCard) return { state, succeeded: false, log: 'The selected SWAP cards were no longer available.' }
-    const players = state.players.map((player) => {
-      if (player.id === actor.id) return { ...player, symbols: [...player.symbols.filter((card) => card.id !== actorCard.id), targetCard] }
-      if (player.id === target.id) return { ...player, symbols: [...player.symbols.filter((card) => card.id !== targetCard.id), actorCard] }
-      return player
-    })
-    return { state: { ...state, players }, succeeded: true, log: `${actor.name} and ${target.name} swapped Symbols.` }
+    if (!actorCard || target.symbols.length === 0) {
+      return { state, succeeded: false, log: 'The SWAP offer was no longer available.' }
+    }
+    const pendingDecision: SwapDecision = {
+      id: crypto.randomUUID(),
+      kind: 'swap',
+      actorId: actor.id,
+      targetId: target.id,
+      action,
+      offeredCard: actorCard,
+      deadline: now + SWAP_DECISION_MS,
+    }
+    return {
+      state: {
+        ...state,
+        players: updatePlayer(state, actor.id, { symbols: actor.symbols.filter((card) => card.id !== actorCard.id) }),
+        pendingDecision,
+      },
+      succeeded: true,
+      log: `${actor.name} offered ${actorCard.title}. ${target.name} must choose the return Symbol.`,
+    }
   }
 
   if (action.title === 'PEEK') {
     const viewerId = reversed ? target.id : actor.id
     const targetId = reversed ? actor.id : target.id
     return {
-      state: { ...state, peekViews: [...state.peekViews.filter((view) => view.viewerId !== viewerId), { viewerId, targetId }] },
+      state: {
+        ...state,
+        peekViews: [
+          ...state.peekViews.filter((view) => view.viewerId !== viewerId),
+          { id: crypto.randomUUID(), viewerId, targetId },
+        ],
+      },
       succeeded: true,
       log: `${state.players.find((player) => player.id === viewerId)?.name} peeked at a hand.`,
     }
@@ -749,6 +998,12 @@ function applyActionEffect(state: GameState, pending: PendingEvent, reversed: bo
   }
 
   return { state, succeeded: false, log: `${action.title} had no effect.` }
+}
+
+export function consumePeekView(state: GameState, playerId: string, viewId: string): GameState {
+  const view = state.peekViews.find((candidate) => candidate.id === viewId && candidate.viewerId === playerId)
+  if (!view) return state
+  return { ...state, peekViews: state.peekViews.filter((candidate) => candidate.id !== viewId) }
 }
 
 function awardReactionProofs(state: GameState, pending: PendingEvent, active: boolean[]) {
@@ -774,6 +1029,21 @@ function resolveStack(pending: PendingEvent) {
   return active
 }
 
+export function getActionResolution(pending: PendingEvent): ActionResolution {
+  if (pending.kind !== 'action' || !pending.action) return { kind: 'success' }
+  const active = resolveStack(pending)
+  if (!active[0]) {
+    const reaction = pending.reactions[0]
+    return { kind: 'cancelled', ...(reaction ? { reaction } : {}) }
+  }
+  const effectiveReactions = pending.reactions.filter((_, index) => active[index + 1])
+  const protectedReaction = effectiveReactions.find((play) => play.card.title === 'PROTECTED')
+  if (protectedReaction) return { kind: 'blocked', reaction: protectedReaction }
+  const reversedReaction = effectiveReactions.find((play) => play.card.title === 'REVERSE')
+  if (reversedReaction) return { kind: 'reversed', reaction: reversedReaction }
+  return { kind: 'success' }
+}
+
 function settleIfUncontested(state: GameState, now: number) {
   return eligibleResponderIds(state).length === 0 ? resolvePending(state, now, true) : state
 }
@@ -788,7 +1058,7 @@ function validActionOptions(state: GameState, actor: Player, action: ActionCard,
   if (!target) return false
   if (action.title === 'STEAL') return target.symbols.length > 0
   if (action.title === 'SWAP') {
-    return actor.symbols.some((card) => card.id === options.actorSymbolId) && target.symbols.some((card) => card.id === options.targetSymbolId)
+    return actor.symbols.some((card) => card.id === options.actorSymbolId) && target.symbols.length > 0
   }
   if (action.title === 'ALLIANCE') {
     return !state.alliances.some((alliance) => allianceHasPlayer(alliance, actor.id) || allianceHasPlayer(alliance, target.id))
@@ -828,8 +1098,9 @@ function patternPayment(player: Player, pattern: PatternCard): PatternPayment | 
     return proof ? { ...noSymbols, proofIds: [proof.id] } : null
   }
   if (pattern.id === 'P09' || pattern.id === 'P10') {
-    const proof = player.proofs.find((card) => card.kind === 'Reaction')
-    return proof ? { ...noSymbols, proofIds: [proof.id] } : null
+    const proofs = player.proofs.filter((card) => card.kind === 'Reaction').slice(0, pattern.id === 'P10' ? 2 : 1)
+    const required = pattern.id === 'P10' ? 2 : 1
+    return proofs.length === required ? { ...noSymbols, proofIds: proofs.map((proof) => proof.id) } : null
   }
   if (pattern.id === 'P11') {
     const symbolPart = symbolPayment(player, symbols.map((symbol) => targetCounts([[symbol, 3]])))
@@ -867,6 +1138,62 @@ function targetCounts(entries: Array<[SymbolName, number]>) {
 function combinations<T>(items: T[], size: number): T[][] {
   if (size === 0) return [[]]
   return items.flatMap((item, index) => combinations(items.slice(index + 1), size - 1).map((rest) => [item, ...rest]))
+}
+
+export function symbolHandValue(player: Player) {
+  const counts = Object.fromEntries(symbols.map((symbol) => [symbol, 0])) as Record<SymbolName, number>
+  player.symbols.forEach((card) => { counts[card.title] += 1 })
+  const ready = player.patterns
+    .filter((pattern) => canScore(player, pattern))
+    .reduce((total, pattern) => total + pattern.points * 1000, 0)
+  const progress = player.patterns.reduce((total, pattern) => {
+    const targets = collectionTargets(pattern.id)
+    if (targets.length === 0) return total
+    const best = Math.max(...targets.map((target) =>
+      symbols.reduce((matched, symbol) => matched + Math.min(counts[symbol], target[symbol]), 0),
+    ))
+    return total + best * pattern.points * 20
+  }, 0)
+  const matching = symbols.reduce((total, symbol) => total + counts[symbol] * counts[symbol] * 5, 0)
+  const diversity = symbols.filter((symbol) => counts[symbol] > 0).length * 8
+  return ready + progress + matching + diversity
+}
+
+export function bestExchangeCard(player: Player, incoming: SymbolCard) {
+  return [...player.symbols].sort((left, right) => {
+    const leftValue = symbolHandValue({
+      ...player,
+      symbols: [...player.symbols.filter((card) => card.id !== left.id), incoming],
+    })
+    const rightValue = symbolHandValue({
+      ...player,
+      symbols: [...player.symbols.filter((card) => card.id !== right.id), incoming],
+    })
+    return rightValue - leftValue || left.id.localeCompare(right.id)
+  })[0]
+}
+
+export function leastUsefulSymbol(player: Player) {
+  return [...player.symbols].sort((left, right) => {
+    const leftValue = symbolHandValue({ ...player, symbols: player.symbols.filter((card) => card.id !== left.id) })
+    const rightValue = symbolHandValue({ ...player, symbols: player.symbols.filter((card) => card.id !== right.id) })
+    return rightValue - leftValue || left.id.localeCompare(right.id)
+  })[0]
+}
+
+function collectionTargets(patternId: string): Array<Record<SymbolName, number>> {
+  if (patternId === 'P01' || patternId === 'P11') return symbols.map((symbol) => targetCounts([[symbol, 3]]))
+  if (patternId === 'P02') return combinations(symbols, 3).map((set) => targetCounts(set.map((symbol) => [symbol, 1])))
+  if (patternId === 'P03') return [targetCounts(symbols.map((symbol) => [symbol, 1]))]
+  if (patternId === 'P04') return symbols.map((symbol) => targetCounts([[symbol, 4]]))
+  if (patternId === 'P05') {
+    return symbols.flatMap((pair) =>
+      symbols
+        .filter((omitted) => omitted !== pair)
+        .map((omitted) => targetCounts(symbols.filter((symbol) => symbol !== omitted).map((symbol) => [symbol, symbol === pair ? 2 : 1]))),
+    )
+  }
+  return []
 }
 
 function drawActions(state: Pick<GameState, 'actionDeck' | 'actionDiscard'>, count: number) {
@@ -907,6 +1234,70 @@ function markEndCondition(state: GameState): GameState {
     return { ...state, endTriggered: true, endReason: 'The Symbol Market can no longer be refilled.' }
   }
   return state
+}
+
+function removeAlliances(state: GameState, shouldRemove: (alliance: Alliance) => boolean): GameState {
+  let players = state.players
+  const alliances: Alliance[] = []
+  state.alliances.forEach((alliance) => {
+    if (!shouldRemove(alliance)) {
+      alliances.push(alliance)
+      return
+    }
+    const proposal = alliance.proposal
+    const proposer = players.find((player) => player.id === proposal?.proposerId)
+    if (proposal && proposer && !proposer.symbols.some((card) => card.id === proposal.offeredCard.id)) {
+      players = players.map((player) => player.id === proposer.id
+        ? { ...player, symbols: [...player.symbols, proposal.offeredCard] }
+        : player)
+    }
+  })
+  return { ...state, players, alliances }
+}
+
+export function normalizeGameState(input: GameState): GameState {
+  const source = input as GameState & {
+    roundLimit?: unknown
+    pendingDecision?: unknown
+    alliances?: Array<Alliance & { proposal?: Partial<TradeProposal> & { giveCardId?: string } }>
+    peekViews?: Array<Partial<PeekView>>
+  }
+  const roundLimit = source.roundLimit === 6 || source.roundLimit === 8 || source.roundLimit === 10
+    ? source.roundLimit
+    : null
+  const alliances = (source.alliances ?? []).map((alliance) => {
+    const proposal = alliance.proposal
+    const validProposal = proposal &&
+      proposal.offeredCard?.deck === 'Symbol' &&
+      typeof proposal.proposerId === 'string' &&
+      typeof proposal.recipientId === 'string'
+    return validProposal ? alliance as Alliance : { ...alliance, proposal: undefined }
+  })
+  const decision = source.pendingDecision as Partial<SwapDecision> | null | undefined
+  const pendingDecision = decision?.kind === 'swap' &&
+    decision.offeredCard?.deck === 'Symbol' &&
+    decision.action?.deck === 'Action' &&
+    typeof decision.actorId === 'string' &&
+    typeof decision.targetId === 'string' &&
+    typeof decision.deadline === 'number'
+    ? decision as SwapDecision
+    : null
+  const peekViews = (source.peekViews ?? []).flatMap((view, index) => {
+    if (typeof view.viewerId !== 'string' || typeof view.targetId !== 'string') return []
+    return [{
+      id: typeof view.id === 'string' && view.id ? view.id : `legacy-peek-${input.turnSerial}-${index}-${view.viewerId}-${view.targetId}`,
+      viewerId: view.viewerId,
+      targetId: view.targetId,
+    }]
+  })
+  return {
+    ...input,
+    players: (input.players ?? []).map((player) => ({ ...player, milestones: player.milestones ?? [] })),
+    roundLimit,
+    pendingDecision,
+    alliances,
+    peekViews,
+  }
 }
 
 function allianceHasPlayer(alliance: Alliance, playerId: string) {

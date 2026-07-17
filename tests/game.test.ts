@@ -2,29 +2,44 @@ import { describe, expect, it } from 'vitest'
 
 import {
   REACTION_WINDOW_MS,
+  SWAP_DECISION_MS,
+  addBot,
   addPlayer,
   advanceStep,
+  autoAdvanceTurn,
   beginAction,
   buildDecks,
   canScore,
+  cancelTrade,
   createLobby,
   eligibleReactionCards,
   endTurn,
+  getActionResolution,
   offerTrade,
+  normalizeGameState,
   passReaction,
   patternCards,
   playReaction,
+  reclaimBotSeat,
+  removeBot,
+  replacePlayersWithBots,
   respondToTrade,
+  respondToSwap,
+  resolveSwapDecision,
   scorePattern,
   startGame,
+  setRoundLimit,
   takeMarket,
   convertSymbols,
+  consumePeekView,
 } from '../src/game'
+import { applyBotMove, planBotMove } from '../src/bot'
 import type {
   ActionCard,
   ActionName,
   GameState,
   PatternCard,
+  PendingEvent,
   Player,
   SymbolCard,
   SymbolName,
@@ -36,6 +51,19 @@ function action(title: ActionName, copy = 0): ActionCard {
   const card = buildDecks().actionDeck.filter((candidate) => candidate.title === title)[copy]
   if (!card) throw new Error(`Missing ${title} copy ${copy}`)
   return { ...card }
+}
+
+function pendingAction(reactions: PendingEvent['reactions'] = []): PendingEvent {
+  return {
+    id: 'pending-action',
+    kind: 'action',
+    actorId: 'actor',
+    action: action('STEAL'),
+    options: { targetId: 'target' },
+    reactions,
+    passedPlayerIds: [],
+    deadline: NOW + REACTION_WINDOW_MS,
+  }
 }
 
 function pattern(id: string): PatternCard {
@@ -108,10 +136,12 @@ function controlledGame(names = ['Ada', 'Ben']) {
     currentPlayer: 0,
     firstMove: 0,
     round: 1,
+    roundLimit: null,
     turnSerial: 1,
     step: 'action',
     picksRemaining: 1,
     pending: null,
+    pendingDecision: null,
     alliances: [],
     peekViews: [],
     endTriggered: false,
@@ -227,6 +257,16 @@ describe('decks and setup', () => {
     const { state } = createLobby('Solo')
     expect(startGame(state)).toBe(state)
   })
+
+  it('adds and removes lobby bots without changing human seats', () => {
+    const lobby = createLobby('Ada')
+    const withBot = addBot(lobby.state, 'Atlas')
+    const bot = withBot.players.find((player) => player.isBot)
+
+    expect(withBot.players).toHaveLength(2)
+    expect(bot).toMatchObject({ name: 'Atlas', isBot: true })
+    expect(removeBot(withBot, bot!.id).players).toEqual(lobby.state.players)
+  })
 })
 
 describe('Balanced Set', () => {
@@ -333,6 +373,21 @@ describe('WILD SYMBOL and scoring proofs', () => {
     expect(state.actionDiscard.map((card) => card.id)).toEqual(expect.arrayContaining([steal.id, peek.id]))
     expect(state.actionDiscard.map((card) => card.id)).not.toContain(wait.id)
   })
+
+  it('requires and consumes two successful Reaction proofs for Interruption', () => {
+    const first = action('WAIT!')
+    const second = action('PROTECTED')
+    const oneProof = playerWith({ proofs: [first] })
+    const twoProofs = playerWith({ proofs: [first, second] })
+    expect(canScore(oneProof, pattern('P10'))).toBe(false)
+    expect(canScore(twoProofs, pattern('P10'))).toBe(true)
+  })
+
+  it('accepts either a Standard or Reaction Action proof for Opportunist', () => {
+    const matching = symbolCards(['Leaf', 'Leaf', 'Leaf'], 'opportunist')
+    expect(canScore(playerWith({ symbols: matching, proofs: [action('PEEK')] }), pattern('P11'))).toBe(true)
+    expect(canScore(playerWith({ symbols: matching, proofs: [action('MINE!')] }), pattern('P11'))).toBe(true)
+  })
 })
 
 describe('DOUBLE PICK and Action recycling', () => {
@@ -411,6 +466,178 @@ describe('DOUBLE PICK and Action recycling', () => {
   })
 })
 
+describe('automatic phase progression', () => {
+  it('skips Action and conversion when the active player has no legal option', () => {
+    const game = controlledGame()
+
+    const state = autoAdvanceTurn(game.state)
+
+    expect(state).toMatchObject({
+      currentPlayer: 0,
+      step: 'market',
+      turnSerial: 1,
+    })
+  })
+
+  it('does not pause on Reaction or WILD cards that cannot be played as Actions', () => {
+    const game = controlledGame()
+    const [actorId] = game.ids
+    const state = setPlayer(game.state, actorId, {
+      actions: [action('WAIT!'), action('WILD SYMBOL')],
+    })
+
+    expect(autoAdvanceTurn(state).step).toBe('market')
+  })
+
+  it('keeps a phase open when the player has a legal Action or conversion', () => {
+    const game = controlledGame()
+    const [actorId] = game.ids
+    const doublePick = setPlayer(game.state, actorId, {
+      actions: [action('DOUBLE PICK')],
+    })
+    const payment = symbolCards(['Wave', 'Leaf'], 'auto-convert')
+    const conversion = setPlayer({
+      ...game.state,
+      actionDiscard: [action('PEEK')],
+    }, actorId, {
+      symbols: payment,
+    })
+
+    expect(autoAdvanceTurn(doublePick).step).toBe('action')
+    expect(autoAdvanceTurn(conversion).step).toBe('convert')
+  })
+
+  it('ends the turn when Score has no completed Pattern, but preserves a valid scoring choice', () => {
+    const game = controlledGame()
+    const [actorId, nextId] = game.ids
+    const noScore = { ...game.state, step: 'score' as const }
+    const waves = symbolCards(['Wave', 'Wave', 'Wave'], 'auto-score')
+    const readyToScore = setPlayer(noScore, actorId, {
+      patterns: [pattern('P01')],
+      symbols: waves,
+    })
+
+    const ended = autoAdvanceTurn(noScore)
+
+    expect(ended.players[ended.currentPlayer].id).toBe(nextId)
+    expect(ended.turnSerial).toBe(2)
+    expect(autoAdvanceTurn(readyToScore)).toBe(readyToScore)
+  })
+})
+
+describe('test bots and abandoned-seat recovery', () => {
+  it('uses the same Standard Action and proof flow as a human player', () => {
+    const game = controlledGame()
+    const [botId] = game.ids
+    const doublePick = action('DOUBLE PICK')
+    const state = setPlayer(game.state, botId, { isBot: true, actions: [doublePick] })
+
+    const move = planBotMove(state)
+    const next = move ? applyBotMove(state, move, NOW) : state
+
+    expect(move).toMatchObject({ kind: 'action', playerId: botId })
+    expect(next).toMatchObject({ pending: null, step: 'convert', picksRemaining: 2 })
+    expect(getPlayer(next, botId).proofs).toEqual([doublePick])
+  })
+
+  it('answers a human Action with a legal bot Reaction', () => {
+    const game = controlledGame()
+    const [actorId, botId] = game.ids
+    const peek = action('PEEK')
+    const wait = action('WAIT!')
+    let state = setPlayer(game.state, actorId, { actions: [peek] })
+    state = setPlayer(state, botId, { isBot: true, actions: [wait] })
+    state = beginAction(state, actorId, peek.id, { targetId: botId }, NOW)
+
+    const move = planBotMove(state)
+    state = move ? applyBotMove(state, move, NOW + 1) : state
+
+    expect(move).toMatchObject({ kind: 'reaction', playerId: botId })
+    expect(state.pending).toBeNull()
+    expect(getPlayer(state, botId).proofs).toEqual([wait])
+    expect(getPlayer(state, actorId).proofs).toEqual([])
+  })
+
+  it('chooses a Market card and scores the highest-value ready Pattern', () => {
+    const game = controlledGame()
+    const [botId] = game.ids
+    const heldWaves = symbolCards(['Wave', 'Wave'], 'bot-held')
+    let state = setPlayer({ ...game.state, step: 'market' }, botId, {
+      isBot: true,
+      symbols: heldWaves,
+      patterns: [pattern('P01'), pattern('P02')],
+    })
+    const wave = state.market.find((card) => card.title === 'Wave')!
+
+    const marketMove = planBotMove(state)
+    state = marketMove ? applyBotMove(state, marketMove, NOW) : state
+
+    expect(marketMove).toMatchObject({ kind: 'market', card: { id: wave.id } })
+    expect(getPlayer(state, botId).symbols.map((card) => card.title)).toEqual(['Wave', 'Wave', 'Wave'])
+
+    const scoreMove = planBotMove(state)
+    state = scoreMove ? applyBotMove(state, scoreMove, NOW + 1) : state
+
+    expect(scoreMove).toMatchObject({ kind: 'score', pattern: { id: 'P01' } })
+    expect(getPlayer(state, botId).score).toBe(3)
+  })
+
+  it('preserves a disconnected seat and lets the returning human reclaim it', () => {
+    const game = controlledGame()
+    const [, disconnectedId] = game.ids
+    const cards = symbolCards(['Moon', 'Leaf'], 'preserved')
+    const original = setPlayer(game.state, disconnectedId, {
+      score: 8,
+      symbols: cards,
+      patterns: [pattern('P04')],
+    })
+
+    const withTakeover = replacePlayersWithBots(original, [disconnectedId])
+    const bot = getPlayer(withTakeover, disconnectedId)
+    const reclaimed = reclaimBotSeat(withTakeover, disconnectedId)
+
+    expect(bot).toMatchObject({ isBot: true, botOriginalName: 'Ben', score: 8, symbols: cards })
+    expect(getPlayer(reclaimed, disconnectedId)).toMatchObject({
+      isBot: false,
+      botOriginalName: undefined,
+      name: 'Ben',
+      score: 8,
+      symbols: cards,
+    })
+  })
+})
+
+describe('Action resolution feedback', () => {
+  it('reports only effective counter cards', () => {
+    const wait = action('WAIT!')
+    const secondWait = action('WAIT!', 1)
+    const protectedCard = action('PROTECTED')
+    const reverse = action('REVERSE')
+
+    expect(getActionResolution(pendingAction())).toEqual({ kind: 'success' })
+    expect(getActionResolution(pendingAction([{ playerId: 'target', card: wait }]))).toEqual({
+      kind: 'cancelled',
+      reaction: { playerId: 'target', card: wait },
+    })
+    expect(getActionResolution(pendingAction([
+      { playerId: 'target', card: wait },
+      { playerId: 'observer', card: secondWait },
+    ]))).toEqual({ kind: 'success' })
+    expect(getActionResolution(pendingAction([{ playerId: 'target', card: protectedCard }]))).toEqual({
+      kind: 'blocked',
+      reaction: { playerId: 'target', card: protectedCard },
+    })
+    expect(getActionResolution(pendingAction([
+      { playerId: 'target', card: protectedCard },
+      { playerId: 'observer', card: wait },
+    ]))).toEqual({ kind: 'success' })
+    expect(getActionResolution(pendingAction([{ playerId: 'target', card: reverse }]))).toEqual({
+      kind: 'reversed',
+      reaction: { playerId: 'target', card: reverse },
+    })
+  })
+})
+
 describe('Reaction windows and WAIT chains', () => {
   it('uses the first reaction click, then permits only WAIT responses to that reaction', () => {
     const game = controlledGame(['Ada', 'Ben', 'Cy'])
@@ -455,10 +682,68 @@ describe('Reaction windows and WAIT chains', () => {
     state = passReaction(state, observerId, NOW + 2)
 
     expect(state.pending).toBeNull()
-    expect(state.peekViews).toContainEqual({ viewerId: actorId, targetId })
+    expect(state.peekViews).toHaveLength(1)
+    expect(state.peekViews[0]).toMatchObject({ viewerId: actorId, targetId })
+    expect(state.peekViews[0].id).toBeTruthy()
     expect(getPlayer(state, actorId).proofs).toEqual([peek])
     expect(getPlayer(state, targetId).actions).toEqual([targetWait])
     expect(getPlayer(state, observerId).actions).toEqual([observerWait])
+  })
+
+  it('lets only the PEEK viewer consume their private reveal', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const peek = action('PEEK')
+    let state = setPlayer(game.state, actorId, { actions: [peek] })
+    state = beginAction(state, actorId, peek.id, { targetId }, NOW)
+
+    const view = state.peekViews[0]
+    expect(view).toMatchObject({ viewerId: actorId, targetId })
+    expect(consumePeekView(state, targetId, view.id)).toBe(state)
+    expect(consumePeekView(state, actorId, view.id).peekViews).toEqual([])
+  })
+
+  it('does not reveal a hand when PEEK is cancelled', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const peek = action('PEEK')
+    const wait = action('WAIT!')
+    let state = setPlayer(game.state, actorId, { actions: [peek] })
+    state = setPlayer(state, targetId, { actions: [wait] })
+
+    state = beginAction(state, actorId, peek.id, { targetId }, NOW)
+    state = playReaction(state, targetId, wait.id, NOW + 1)
+
+    expect(state.peekViews).toEqual([])
+  })
+
+  it('reveals the original actor to the player who reverses PEEK', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const peek = action('PEEK')
+    const reverse = action('REVERSE')
+    let state = setPlayer(game.state, actorId, { actions: [peek] })
+    state = setPlayer(state, targetId, { actions: [reverse] })
+
+    state = beginAction(state, actorId, peek.id, { targetId }, NOW)
+    state = playReaction(state, targetId, reverse.id, NOW + 1)
+
+    expect(state.peekViews).toHaveLength(1)
+    expect(state.peekViews[0]).toMatchObject({ viewerId: targetId, targetId: actorId })
+  })
+
+  it('makes Saboteur ready only when STEAL resolves for its actor', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const steal = action('STEAL')
+    const targetSymbol = symbolCards(['Moon'], 'saboteur-target')[0]
+    let state = setPlayer(game.state, actorId, { actions: [steal], patterns: [pattern('P06')] })
+    state = setPlayer(state, targetId, { symbols: [targetSymbol] })
+
+    state = beginAction(state, actorId, steal.id, { targetId }, NOW)
+
+    expect(getPlayer(state, actorId).proofs).toEqual([steal])
+    expect(canScore(getPlayer(state, actorId), pattern('P06'))).toBe(true)
   })
 
   it('lets one WAIT cancel the original Action and records only the WAIT as proof', () => {
@@ -467,7 +752,7 @@ describe('Reaction windows and WAIT chains', () => {
     const steal = action('STEAL')
     const wait = action('WAIT!')
     const targetSymbol = symbolCards(['Moon'], 'wait-target')[0]
-    let state = setPlayer(game.state, actorId, { actions: [steal] })
+    let state = setPlayer(game.state, actorId, { actions: [steal], patterns: [pattern('P06')] })
     state = setPlayer(state, targetId, { actions: [wait], symbols: [targetSymbol] })
 
     state = beginAction(state, actorId, steal.id, { targetId }, NOW)
@@ -476,6 +761,7 @@ describe('Reaction windows and WAIT chains', () => {
     expect(state.pending).toBeNull()
     expect(getPlayer(state, actorId).symbols).toEqual([])
     expect(getPlayer(state, actorId).proofs).toEqual([])
+    expect(canScore(getPlayer(state, actorId), pattern('P06'))).toBe(false)
     expect(getPlayer(state, targetId).symbols).toEqual([targetSymbol])
     expect(getPlayer(state, targetId).proofs).toEqual([wait])
     expect(state.actionDiscard.map((card) => card.id)).toContain(steal.id)
@@ -533,16 +819,19 @@ describe('Reaction windows and WAIT chains', () => {
     const reverse = action('REVERSE')
     const actorSymbol = symbolCards(['Leaf'], 'reverse-actor')[0]
     const targetSymbol = symbolCards(['Moon'], 'reverse-target')[0]
-    let state = setPlayer(game.state, actorId, { actions: [steal], symbols: [actorSymbol] })
+    let state = setPlayer(game.state, actorId, { actions: [steal], symbols: [actorSymbol], patterns: [pattern('P06')] })
     state = setPlayer(state, targetId, { actions: [reverse], symbols: [targetSymbol] })
 
     state = beginAction(state, actorId, steal.id, { targetId }, NOW)
     state = playReaction(state, targetId, reverse.id, NOW + 1)
 
     expect(getPlayer(state, actorId).symbols).toEqual([])
+    expect(getPlayer(state, actorId).proofs).toEqual([])
+    expect(canScore(getPlayer(state, actorId), pattern('P06'))).toBe(false)
     expect(getPlayer(state, targetId).symbols).toEqual([targetSymbol, actorSymbol])
     expect(getPlayer(state, targetId).proofs).toEqual([reverse])
-    expect(canScore(getPlayer(state, targetId), pattern('P10'))).toBe(true)
+    expect(state.actionDiscard.map((card) => card.id)).toContain(steal.id)
+    expect(canScore(getPlayer(state, targetId), pattern('P10'))).toBe(false)
   })
 
   it('gives a MINE responder the selected Market card and a Reaction proof', () => {
@@ -562,7 +851,7 @@ describe('Reaction windows and WAIT chains', () => {
     expect(getPlayer(state, responderId).symbols).toEqual([selected])
     expect(getPlayer(state, responderId).proofs).toEqual([mine])
     expect(canScore(getPlayer(state, responderId), pattern('P09'))).toBe(true)
-    expect(canScore(getPlayer(state, responderId), pattern('P10'))).toBe(true)
+    expect(canScore(getPlayer(state, responderId), pattern('P10'))).toBe(false)
     expect(state.market).toHaveLength(5)
   })
 
@@ -581,8 +870,90 @@ describe('Reaction windows and WAIT chains', () => {
   })
 })
 
+describe('recipient-selected SWAP', () => {
+  it('escrows the offered card and waits for the target to choose the return card', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const swap = action('SWAP')
+    const offered = symbolCards(['Sun'], 'swap-offer')[0]
+    const returns = symbolCards(['Wave', 'Leaf'], 'swap-return')
+    let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
+    state = setPlayer(state, targetId, { symbols: returns })
+
+    state = beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)
+
+    expect(state.pending).toBeNull()
+    expect(state.pendingDecision).toMatchObject({
+      actorId,
+      targetId,
+      action: swap,
+      offeredCard: offered,
+      deadline: NOW + SWAP_DECISION_MS,
+    })
+    expect(getPlayer(state, actorId).symbols).toEqual([])
+    expect(getPlayer(state, actorId).proofs).toEqual([])
+    expect(advanceStep(state, actorId)).toBe(state)
+
+    state = respondToSwap(state, targetId, returns[1].id)
+    expect(state.pendingDecision).toBeNull()
+    expect(state.step).toBe('convert')
+    expect(getPlayer(state, actorId).symbols).toEqual([returns[1]])
+    expect(getPlayer(state, actorId).proofs).toEqual([swap])
+    expect(getPlayer(state, targetId).symbols).toEqual([returns[0], offered])
+  })
+
+  it('allows WAIT or PROTECTED against SWAP but never REVERSE', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const swap = action('SWAP')
+    const offered = symbolCards(['Sun'], 'swap-reaction-offer')[0]
+    const targetCard = symbolCards(['Leaf'], 'swap-reaction-target')[0]
+    const wait = action('WAIT!')
+    const protectedCard = action('PROTECTED')
+    const reverse = action('REVERSE')
+    let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
+    state = setPlayer(state, targetId, { actions: [wait, protectedCard, reverse], symbols: [targetCard] })
+
+    state = beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)
+    expect(cardTitles(eligibleReactionCards(state, targetId))).toEqual(['PROTECTED', 'WAIT!'])
+  })
+
+  it('chooses the strategically best return card when the 12-second decision expires', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const swap = action('SWAP')
+    const offered = symbolCards(['Sun'], 'timeout-offer')[0]
+    const targetCards = symbolCards(['Wave', 'Wave', 'Leaf'], 'timeout-target')
+    let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
+    state = setPlayer(state, targetId, { patterns: [pattern('P01')], symbols: targetCards })
+    state = beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)
+
+    state = resolveSwapDecision(state, NOW + SWAP_DECISION_MS)
+
+    expect(getPlayer(state, actorId).symbols).toEqual([targetCards[2]])
+    expect(getPlayer(state, targetId).symbols).toEqual([targetCards[0], targetCards[1], offered])
+  })
+
+  it('lets a bot recipient resolve the pending decision', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const swap = action('SWAP')
+    const offered = symbolCards(['Moon'], 'bot-swap-offer')[0]
+    const targetCard = symbolCards(['Flame'], 'bot-swap-target')[0]
+    let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
+    state = setPlayer(state, targetId, { isBot: true, symbols: [targetCard] })
+    state = beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)
+
+    const move = planBotMove(state)
+    expect(move).toMatchObject({ kind: 'swap-response', playerId: targetId, card: targetCard })
+    state = move ? applyBotMove(state, move, NOW + 900) : state
+    expect(state.pendingDecision).toBeNull()
+    expect(getPlayer(state, actorId).symbols).toEqual([targetCard])
+  })
+})
+
 describe('Alliances', () => {
-  it('forms an Alliance, supports one accepted voluntary trade, and blocks a second trade', () => {
+  it('escrows one offered card, lets the recipient choose any return, and blocks a second trade', () => {
     const game = controlledGame()
     const [ownerId, partnerId] = game.ids
     const allianceCard = action('ALLIANCE')
@@ -597,49 +968,58 @@ describe('Alliances', () => {
     expect(state.alliances[0]).toMatchObject({ ownerId, partnerId, tradeUsed: false })
     expect(getPlayer(state, ownerId).proofs).toEqual([allianceCard])
 
-    state = offerTrade(state, ownerId, offered.id, 'Leaf')
+    state = offerTrade(state, ownerId, offered.id)
+    expect(getPlayer(state, ownerId).symbols).toEqual([])
     expect(state.alliances[0].proposal).toMatchObject({
       proposerId: ownerId,
       recipientId: partnerId,
-      giveCardId: offered.id,
-      requestedSymbol: 'Leaf',
+      offeredCard: offered,
     })
-    state = respondToTrade(state, partnerId, requested.id)
+    state = respondToTrade(state, partnerId, otherPartnerCard.id)
 
-    expect(getPlayer(state, ownerId).symbols).toEqual([requested])
-    expect(getPlayer(state, partnerId).symbols).toEqual([otherPartnerCard, offered])
+    expect(getPlayer(state, ownerId).symbols).toEqual([otherPartnerCard])
+    expect(getPlayer(state, partnerId).symbols).toEqual([requested, offered])
     expect(state.alliances[0]).toMatchObject({ tradeUsed: true, proposal: undefined })
 
-    const secondOffer = offerTrade(state, partnerId, offered.id, 'Leaf')
+    const secondOffer = offerTrade(state, partnerId, offered.id)
     expect(secondOffer).toBe(state)
   })
 
-  it('does not consume the one trade opportunity when a proposal is declined', () => {
+  it('returns escrow on decline or proposer cancellation without consuming the trade', () => {
     const game = controlledGame()
     const [ownerId, partnerId] = game.ids
     const offered = symbolCards(['Wave'], 'decline-owner')[0]
     const alliance = { id: 'alliance', ownerId, partnerId, tradeUsed: false }
     let state = setPlayer({ ...game.state, alliances: [alliance] }, ownerId, { symbols: [offered] })
 
-    state = offerTrade(state, ownerId, offered.id, 'Sun')
+    state = offerTrade(state, ownerId, offered.id)
+    expect(getPlayer(state, ownerId).symbols).toEqual([])
     state = respondToTrade(state, partnerId)
 
+    expect(getPlayer(state, ownerId).symbols).toEqual([offered])
     expect(state.alliances[0]).toEqual(alliance)
-    const retry = offerTrade(state, ownerId, offered.id, 'Moon')
-    expect(retry.alliances[0].proposal?.requestedSymbol).toBe('Moon')
+    state = offerTrade(state, ownerId, offered.id)
+    state = cancelTrade(state, ownerId)
+    expect(getPlayer(state, ownerId).symbols).toEqual([offered])
+    expect(state.alliances[0]).toEqual(alliance)
   })
 
-  it('awards both Allied players +1 and records Friendly Trade progress for a Collection score', () => {
+  it('requires an accepted trade before a Collection score records Friendly Trade progress', () => {
     const game = controlledGame()
     const [ownerId, partnerId] = game.ids
     const allianceCard = action('ALLIANCE')
     const waves = symbolCards(['Wave', 'Wave', 'Wave'], 'alliance-score')
-    let state = setPlayer(game.state, ownerId, { actions: [allianceCard] })
+    const offered = symbolCards(['Sun'], 'alliance-offer')[0]
+    const returned = symbolCards(['Leaf'], 'alliance-return')[0]
+    let state = setPlayer(game.state, ownerId, { actions: [allianceCard], symbols: [offered] })
+    state = setPlayer(state, partnerId, { symbols: [returned] })
 
     state = beginAction(state, ownerId, allianceCard.id, { targetId: partnerId }, NOW)
+    state = offerTrade(state, ownerId, offered.id)
+    state = respondToTrade(state, partnerId, returned.id)
     state = setPlayer({ ...state, step: 'score' }, ownerId, {
       patterns: [pattern('P01')],
-      symbols: waves,
+      symbols: [...waves, returned],
     })
     state = scorePattern(state, ownerId, 'P01')
 
@@ -651,6 +1031,59 @@ describe('Alliances', () => {
     expect(canScore(owner, pattern('P12'))).toBe(true)
     expect(owner.proofs).toEqual([allianceCard])
     expect(state.alliances).toHaveLength(1)
+  })
+
+  it('does not unlock Friendly Trade when no Alliance trade was accepted', () => {
+    const game = controlledGame()
+    const [ownerId, partnerId] = game.ids
+    const waves = symbolCards(['Wave', 'Wave', 'Wave'], 'untraded-score')
+    let state: GameState = {
+      ...game.state,
+      step: 'score',
+      alliances: [{ id: 'alliance', ownerId, partnerId, tradeUsed: false }],
+    }
+    state = setPlayer(state, ownerId, { patterns: [pattern('P01')], symbols: waves })
+    state = scorePattern(state, ownerId, 'P01')
+    expect(getPlayer(state, ownerId).milestones).toEqual([])
+    expect(canScore(getPlayer(state, ownerId), pattern('P12'))).toBe(false)
+  })
+
+  it('returns an escrowed offer when the Alliance expires', () => {
+    const game = controlledGame()
+    const [ownerId, partnerId] = game.ids
+    const offered = symbolCards(['Moon'], 'expiry-offer')[0]
+    let state: GameState = {
+      ...game.state,
+      currentPlayer: 1,
+      firstMove: 1,
+      alliances: [{ id: 'alliance', ownerId, partnerId, tradeUsed: false }],
+    }
+    state = setPlayer(state, ownerId, { symbols: [offered] })
+    state = offerTrade(state, ownerId, offered.id)
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(ownerId)
+    expect(state.alliances).toEqual([])
+    expect(getPlayer(state, ownerId).symbols).toEqual([offered])
+  })
+
+  it('lets a bot recipient strategically accept an equal-or-better Alliance trade', () => {
+    const game = controlledGame()
+    const [ownerId, partnerId] = game.ids
+    const offered = symbolCards(['Wave'], 'bot-trade-offer')[0]
+    const returned = symbolCards(['Leaf'], 'bot-trade-return')[0]
+    let state: GameState = {
+      ...game.state,
+      alliances: [{ id: 'alliance', ownerId, partnerId, tradeUsed: false }],
+    }
+    state = setPlayer(state, ownerId, { symbols: [offered] })
+    state = setPlayer(state, partnerId, { isBot: true, symbols: [returned] })
+    state = offerTrade(state, ownerId, offered.id)
+
+    const move = planBotMove(state)
+    expect(move).toMatchObject({ kind: 'alliance-response', playerId: partnerId, card: returned })
+    state = move ? applyBotMove(state, move, NOW + 900) : state
+    expect(state.alliances[0].tradeUsed).toBe(true)
+    expect(getPlayer(state, ownerId).symbols).toEqual([returned])
   })
 
   it('keeps an Alliance active across a round boundary until the owner actually starts their next turn', () => {
@@ -685,6 +1118,66 @@ describe('Alliances', () => {
         allianceCount: 0,
       },
     })
+  })
+})
+
+describe('round limits and room compatibility', () => {
+  it('lets only the host choose the lobby round limit', () => {
+    const lobby = createLobby('Host')
+    const joined = addPlayer(lobby.state, 'Guest')
+    expect(setRoundLimit(joined.state, joined.playerId, 8)).toBe(joined.state)
+    const configured = setRoundLimit(joined.state, lobby.playerId, 8)
+    expect(configured.roundLimit).toBe(8)
+    expect(startGame(configured).roundLimit).toBe(8)
+  })
+
+  it('finishes before drawing or passing the token after the selected full round', () => {
+    const game = controlledGame()
+    const state: GameState = {
+      ...game.state,
+      currentPlayer: 1,
+      firstMove: 0,
+      round: 6,
+      roundLimit: 6,
+      actionDeck: [action('PEEK')],
+    }
+    const finished = endTurn(state)
+    expect(finished.status).toBe('finished')
+    expect(finished.endReason).toBe('The 6-round limit was reached.')
+    expect(finished.round).toBe(6)
+    expect(finished.actionDeck).toEqual(state.actionDeck)
+  })
+
+  it('normalizes old room snapshots and safely clears legacy Alliance proposals', () => {
+    const game = controlledGame()
+    const [ownerId, partnerId] = game.ids
+    const offered = symbolCards(['Sun'], 'legacy-offer')[0]
+    const legacy = {
+      ...setPlayer(game.state, ownerId, { symbols: [offered] }),
+      roundLimit: undefined,
+      pendingDecision: undefined,
+      peekViews: [{ viewerId: ownerId, targetId: partnerId }],
+      alliances: [{
+        id: 'legacy-alliance',
+        ownerId,
+        partnerId,
+        tradeUsed: false,
+        proposal: {
+          id: 'legacy-proposal',
+          proposerId: ownerId,
+          recipientId: partnerId,
+          giveCardId: offered.id,
+          requestedSymbol: 'Leaf',
+        },
+      }],
+    } as unknown as GameState
+    const normalized = normalizeGameState(legacy)
+    expect(normalized.roundLimit).toBeNull()
+    expect(normalized.pendingDecision).toBeNull()
+    expect(normalized.alliances[0].proposal).toBeUndefined()
+    expect(normalized.peekViews[0]).toMatchObject({ viewerId: ownerId, targetId: partnerId })
+    expect(normalized.peekViews[0].id).toContain('legacy-peek-')
+    expect(getPlayer(normalized, ownerId).symbols).toEqual([offered])
   })
 })
 

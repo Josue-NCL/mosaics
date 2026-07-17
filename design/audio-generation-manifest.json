@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "generatedAt": "2026-07-16",
+  "provider": "ElevenLabs",
+  "models": {
+    "soundEffects": "eleven_text_to_sound_v2",
+    "music": "music_v2"
+  },
+  "budget": {
+    "hardKeyLimitCredits": 8000,
+    "sfxAllocationCredits": 2500,
+    "musicAllocationCredits": 3500,
+    "revisionAllocationCredits": 1000,
+    "safetyReserveCredits": 1000
+  },
+  "usage": {
+    "finalSfxSeconds": 60.76,
+    "rejectedSfxSeconds": 1.8,
+    "estimatedSfxCreditsAt20PerSecond": 1252,
+    "musicCredits": null,
+    "musicCreditNote": "The restricted key does not include user_read, and the Music API response did not expose billing. The 8000-credit key quota is the hard stop.",
+    "freeCompositionPlanCalls": 3,
+    "rejectedMusicRequests": 2,
+    "rejectedMusicRequestNote": "Both returned HTTP 422 before generation because force_instrumental cannot accompany a composition plan. No audio was created."
+  },
+  "direction": {
+    "style": "Cinematic ancient magical card arena",
+    "palette": ["ceramic mosaic", "carved stone", "bronze", "parchment", "low strings", "glass chimes", "elemental magic"],
+    "excluded": ["vocals", "speech", "choir", "modern synths", "electric guitars", "trailer braams"]
+  },
+  "soundEffects": [
+    { "file": "card-pick-a.mp3", "seconds": 0.68, "prompt": "Parchment pickup, ceramic click, subtle airy lift" },
+    { "file": "card-pick-b.mp3", "seconds": 0.68, "prompt": "Parchment hand-slide variation, wooden tick, faint shimmer" },
+    { "file": "card-lift.mp3", "seconds": 0.88, "prompt": "Drag-start upward whoosh, ceramic click, magical suspension" },
+    { "file": "card-land-a.mp3", "seconds": 0.88, "prompt": "Firm parchment landing, ceramic clack, controlled low impact" },
+    { "file": "card-land-b.mp3", "seconds": 0.88, "prompt": "Valid placement variation, stone and ceramic tactile knock" },
+    { "file": "card-drop.mp3", "seconds": 0.8, "prompt": "Restrained discard sweep and dry tabletop tap" },
+    { "file": "card-invalid.mp3", "seconds": 0.8, "prompt": "Muted stone knock and descending magical rejection" },
+    { "file": "action.mp3", "seconds": 1.76, "prompt": "Bronze rune seal impact and vivid forward magical surge" },
+    { "file": "reaction.mp3", "seconds": 1.76, "prompt": "Sharp counterspell snap, shield ring and reverse whoosh" },
+    { "file": "resolve-success.mp3", "seconds": 1.2, "prompt": "Compact successful magical resolution" },
+    { "file": "resolve-blocked.mp3", "seconds": 1.2, "prompt": "Magical force striking and dispersing on bronze shield" },
+    { "file": "resolve-cancelled.mp3", "seconds": 1.2, "prompt": "Abrupt bronze snap and extinguished spell energy" },
+    { "file": "counterspell-cancelled.mp3", "seconds": 1.88, "prompt": "Reverse magical suction, crystalline rune-seal fracture, controlled bass impact and brief ember decay" },
+    { "file": "resolve-reversed.mp3", "seconds": 1.36, "prompt": "Projectile curves backward and rune flips into impact" },
+    { "file": "symbol-convert.mp3", "seconds": 1.6, "prompt": "Two ceramic symbols reform as a bronze action sigil" },
+    { "file": "symbol-wave.mp3", "seconds": 1.28, "prompt": "Water ribbon and blue ceramic medallion" },
+    { "file": "symbol-leaf.mp3", "seconds": 1.28, "prompt": "Leaf sweep, wooden growth and green ceramic medallion" },
+    { "file": "symbol-moon.mp3", "seconds": 1.28, "prompt": "Silver arc, violet ceramic resonance and lunar chime" },
+    { "file": "symbol-flame.mp3", "seconds": 1.28, "prompt": "Controlled ignition, red ceramic strike and ember finish" },
+    { "file": "symbol-sun.mp3", "seconds": 1.28, "prompt": "Golden flare, warm ceramic chime and glass sparkle" },
+    { "file": "game-start.mp3", "seconds": 2.56, "prompt": "Stone table awakens and five symbols lock into play" },
+    { "file": "join.mp3", "seconds": 1.28, "prompt": "Welcoming ceramic chimes and magical arrival" },
+    { "file": "disconnect.mp3", "seconds": 1.48, "prompt": "Soft connection fracture and descending ceramic tones" },
+    { "file": "turn.mp3", "seconds": 1.08, "prompt": "Stone token rotation and focused rising chime" },
+    { "file": "tick.mp3", "seconds": 0.48, "prompt": "Precise ceramic countdown tick" },
+    { "file": "market-refill.mp3", "seconds": 1.48, "prompt": "Several parchment cards sweep and reveal across stone" },
+    { "file": "error.mp3", "seconds": 0.8, "prompt": "Two restrained stone knocks and descending tone" },
+    { "file": "pattern-ready.mp3", "seconds": 1.36, "prompt": "Three mosaic tiles align with green-gold shimmer" },
+    { "file": "score.mp3", "seconds": 3.56, "prompt": "Mosaic assembly, ascending chimes and emblem lock" },
+    { "file": "alliance-bonus.mp3", "seconds": 2.2, "prompt": "Two medallions meet and harmonic chimes intertwine" },
+    { "file": "round-transition.mp3", "seconds": 1.76, "prompt": "First-player token rotates with bronze and ceramic accents" },
+    { "file": "victory.mp3", "seconds": 5.0, "prompt": "Triumphant bronze, ceramic, glass and noble low strings" },
+    { "file": "defeat.mp3", "seconds": 3.76, "prompt": "Dignified low strings and fractured ceramic settling" },
+    { "file": "tension-loop.mp3", "seconds": 5.0, "prompt": "Seamless restrained drum, bronze tick and dark magical texture" },
+    { "file": "endgame-loop.mp3", "seconds": 5.0, "prompt": "Seamless bronze ostinato, low-string pulse and magical rhythm" }
+  ],
+  "music": [
+    {
+      "file": "lobby-loop.mp3",
+      "generatedSeconds": 58,
+      "finalSeconds": 56,
+      "tempo": "78 BPM",
+      "prompt": "Welcoming ancient mosaic main-menu theme with stone marimba, ceramic mallets, warm low cellos, bronze percussion and circular harmony",
+      "processing": "Two-second tail-to-head crossfade for a seamless loop"
+    },
+    {
+      "file": "gameplay-loop.mp3",
+      "generatedSeconds": 92,
+      "finalSeconds": 90,
+      "tempo": "84 BPM",
+      "prompt": "Active-table tactical score with cello ostinato, frame drum, ceramic mallets, clay pot taps, bronze percussion and controlled endgame lift",
+      "processing": "Two-second tail-to-head crossfade for a seamless loop"
+    }
+  ]
+}

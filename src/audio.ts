@@ -10,6 +10,8 @@ export type SoundName =
   | 'turn'
   | 'join'
   | 'victory'
+  | 'defeat'
+  | 'disconnect'
   | 'error'
 
 const STORAGE_KEY = 'mosaic-sound-enabled'
@@ -533,6 +535,32 @@ const cuePlayers = {
       )
     })
     scheduleCardBrush(context, destination, startTime + 0.12, 900, 4300, 0.05)
+  },
+  defeat: (context, destination, startTime) => {
+    ;[392, 330, 262, 196].forEach((frequency, index) => {
+      scheduleCeramicTone(
+        context,
+        destination,
+        startTime + index * 0.09,
+        frequency,
+        0.075 - index * 0.006,
+        0.3,
+      )
+    })
+    scheduleNoise(context, destination, {
+      startTime: startTime + 0.08,
+      duration: 0.34,
+      startFrequency: 780,
+      endFrequency: 180,
+      peakGain: 0.045,
+      q: 0.5,
+      color: 0.7,
+    })
+  },
+  disconnect: (context, destination, startTime) => {
+    scheduleCeramicTone(context, destination, startTime, 420, 0.06, 0.16)
+    scheduleCeramicTone(context, destination, startTime + 0.09, 278, 0.055, 0.2)
+    scheduleWoodTap(context, destination, startTime + 0.17, 142, 0.08)
   },
   error: (context, destination, startTime) => {
     scheduleWoodTap(context, destination, startTime, 168, 0.13)
