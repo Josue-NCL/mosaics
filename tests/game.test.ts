@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   REACTION_WINDOW_MS,
@@ -22,9 +22,9 @@ import {
   playReaction,
   reclaimBotSeat,
   removeBot,
+  replacePattern,
   replacePlayersWithBots,
   respondToTrade,
-  respondToSwap,
   resolveSwapDecision,
   scorePattern,
   startGame,
@@ -137,12 +137,14 @@ function controlledGame(names = ['Ada', 'Ben']) {
     firstMove: 0,
     round: 1,
     roundLimit: null,
+    rulesMode: 'classic',
     turnSerial: 1,
     step: 'action',
     picksRemaining: 1,
     pending: null,
     pendingDecision: null,
     alliances: [],
+    duelCeasefire: null,
     peekViews: [],
     endTriggered: false,
     endReason: undefined,
@@ -251,6 +253,27 @@ describe('decks and setup', () => {
       pending: null,
       endTriggered: false,
     })
+  })
+
+  it('starts exactly two players in Duel mode with Duel-specific live card copy', () => {
+    const { state } = startedGame(['Ada', 'Ben'])
+    const actions = [...state.actionDeck, ...state.players.flatMap((player) => player.actions)]
+    const patterns = [...state.patternDeck, ...state.players.flatMap((player) => player.patterns)]
+
+    expect(state.rulesMode).toBe('duel')
+    expect(actions.find((card) => card.title === 'ALLIANCE')?.text).toContain('Ceasefire')
+    expect(patterns.find((card) => card.id === 'P12')?.requirement).toContain('Alliance Ceasefire')
+    expect(state.log[0]).toContain('opens the Duel')
+  })
+
+  it('keeps three and four player games on unchanged Classic card rules', () => {
+    const { state } = startedGame(['Ada', 'Ben', 'Cy'])
+    const actions = [...state.actionDeck, ...state.players.flatMap((player) => player.actions)]
+    const patterns = [...state.patternDeck, ...state.players.flatMap((player) => player.patterns)]
+
+    expect(state.rulesMode).toBe('classic')
+    expect(actions.find((card) => card.title === 'ALLIANCE')?.text).toBe('Become Allied with another player until your next turn.')
+    expect(patterns.find((card) => card.id === 'P12')?.requirement).toContain('Complete an Alliance trade')
   })
 
   it('does not start outside the supported 2-4 player range', () => {
@@ -507,7 +530,7 @@ describe('automatic phase progression', () => {
     expect(autoAdvanceTurn(conversion).step).toBe('convert')
   })
 
-  it('ends the turn when Score has no completed Pattern, but preserves a valid scoring choice', () => {
+  it('keeps Score open for a human Pattern replacement while bots retain automatic ending', () => {
     const game = controlledGame()
     const [actorId, nextId] = game.ids
     const noScore = { ...game.state, step: 'score' as const }
@@ -517,11 +540,50 @@ describe('automatic phase progression', () => {
       symbols: waves,
     })
 
-    const ended = autoAdvanceTurn(noScore)
+    const human = autoAdvanceTurn(noScore)
+    const botState = setPlayer(noScore, actorId, { isBot: true })
+    const ended = autoAdvanceTurn(botState)
 
+    expect(human).toBe(noScore)
     expect(ended.players[ended.currentPlayer].id).toBe(nextId)
     expect(ended.turnSerial).toBe(2)
     expect(autoAdvanceTurn(readyToScore)).toBe(readyToScore)
+  })
+})
+
+describe('Pattern replacement', () => {
+  it.each(['classic', 'duel'] as const)('replaces any active Pattern in %s mode and immediately ends the turn', (rulesMode) => {
+    const game = controlledGame()
+    const [actorId, nextId] = game.ids
+    const activePatterns = [pattern('P01'), pattern('P02')]
+    const deck = [pattern('P03'), pattern('P04')]
+    const readySymbols = symbolCards(['Wave', 'Wave', 'Wave'], `replace-${rulesMode}`)
+    let state: GameState = {
+      ...game.state,
+      rulesMode,
+      step: 'score',
+      patternDeck: deck,
+    }
+    state = setPlayer(state, actorId, { patterns: activePatterns, symbols: readySymbols })
+
+    const replaced = replacePattern(state, actorId, 'P01')
+
+    expect(getPlayer(replaced, actorId).patterns.map((card) => card.id)).toEqual(['P03', 'P02'])
+    expect(replaced.patternDeck.map((card) => card.id)).toEqual(['P04', 'P01'])
+    expect(replaced.players[replaced.currentPlayer].id).toBe(nextId)
+    expect(replaced.step).toBe('action')
+    expect(replaced.turnSerial).toBe(2)
+    expect(scorePattern(replaced, actorId, 'P03')).toBe(replaced)
+  })
+
+  it('does nothing when the Pattern deck has no replacement', () => {
+    const game = controlledGame()
+    const [actorId] = game.ids
+    const state = setPlayer({ ...game.state, step: 'score', patternDeck: [] }, actorId, {
+      patterns: [pattern('P01')],
+    })
+
+    expect(replacePattern(state, actorId, 'P01')).toBe(state)
   })
 })
 
@@ -870,8 +932,8 @@ describe('Reaction windows and WAIT chains', () => {
   })
 })
 
-describe('recipient-selected SWAP', () => {
-  it('escrows the offered card and waits for the target to choose the return card', () => {
+describe('actor-selected blind SWAP', () => {
+  it('exchanges the offered Symbol for the actor-selected face-down target Symbol', () => {
     const game = controlledGame()
     const [actorId, targetId] = game.ids
     const swap = action('SWAP')
@@ -880,26 +942,35 @@ describe('recipient-selected SWAP', () => {
     let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
     state = setPlayer(state, targetId, { symbols: returns })
 
-    state = beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)
+    state = beginAction(state, actorId, swap.id, {
+      targetId,
+      actorSymbolId: offered.id,
+      targetSymbolId: returns[1].id,
+    }, NOW)
 
     expect(state.pending).toBeNull()
-    expect(state.pendingDecision).toMatchObject({
-      actorId,
-      targetId,
-      action: swap,
-      offeredCard: offered,
-      deadline: NOW + SWAP_DECISION_MS,
-    })
-    expect(getPlayer(state, actorId).symbols).toEqual([])
-    expect(getPlayer(state, actorId).proofs).toEqual([])
-    expect(advanceStep(state, actorId)).toBe(state)
-
-    state = respondToSwap(state, targetId, returns[1].id)
     expect(state.pendingDecision).toBeNull()
     expect(state.step).toBe('convert')
     expect(getPlayer(state, actorId).symbols).toEqual([returns[1]])
     expect(getPlayer(state, actorId).proofs).toEqual([swap])
     expect(getPlayer(state, targetId).symbols).toEqual([returns[0], offered])
+  })
+
+  it('does not play SWAP until both selected Symbols are valid', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const swap = action('SWAP')
+    const offered = symbolCards(['Sun'], 'invalid-swap-offer')[0]
+    const targetCard = symbolCards(['Leaf'], 'invalid-swap-target')[0]
+    let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
+    state = setPlayer(state, targetId, { symbols: [targetCard] })
+
+    expect(beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)).toBe(state)
+    expect(beginAction(state, actorId, swap.id, {
+      targetId,
+      actorSymbolId: offered.id,
+      targetSymbolId: 'missing-target-card',
+    }, NOW)).toBe(state)
   })
 
   it('allows WAIT or PROTECTED against SWAP but never REVERSE', () => {
@@ -914,19 +985,82 @@ describe('recipient-selected SWAP', () => {
     let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
     state = setPlayer(state, targetId, { actions: [wait, protectedCard, reverse], symbols: [targetCard] })
 
-    state = beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)
+    state = beginAction(state, actorId, swap.id, {
+      targetId,
+      actorSymbolId: offered.id,
+      targetSymbolId: targetCard.id,
+    }, NOW)
     expect(cardTitles(eligibleReactionCards(state, targetId))).toEqual(['PROTECTED', 'WAIT!'])
   })
 
-  it('chooses the strategically best return card when the 12-second decision expires', () => {
+  it('leaves both hands unchanged when PROTECTED blocks SWAP', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const swap = action('SWAP')
+    const protectedCard = action('PROTECTED')
+    const offered = symbolCards(['Sun'], 'blocked-swap-offer')[0]
+    const targetCard = symbolCards(['Leaf'], 'blocked-swap-target')[0]
+    let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
+    state = setPlayer(state, targetId, { actions: [protectedCard], symbols: [targetCard] })
+
+    state = beginAction(state, actorId, swap.id, {
+      targetId,
+      actorSymbolId: offered.id,
+      targetSymbolId: targetCard.id,
+    }, NOW)
+    state = playReaction(state, targetId, protectedCard.id, NOW + 1)
+
+    expect(state.pending).toBeNull()
+    expect(getPlayer(state, actorId).symbols).toEqual([offered])
+    expect(getPlayer(state, actorId).proofs).toEqual([])
+    expect(getPlayer(state, targetId).symbols).toEqual([targetCard])
+    expect(getPlayer(state, targetId).proofs).toEqual([protectedCard])
+    expect(state.actionDiscard).toContainEqual(swap)
+  })
+
+  it('lets a bot actor choose a face-down target position without valuing its identity', () => {
+    const game = controlledGame()
+    const [actorId, targetId] = game.ids
+    const swap = action('SWAP')
+    const offered = symbolCards(['Sun'], 'bot-actor-swap-offer')[0]
+    const targetCards = symbolCards(['Wave', 'Leaf'], 'bot-actor-swap-target')
+    let state = setPlayer(game.state, actorId, { isBot: true, actions: [swap], symbols: [offered] })
+    state = setPlayer(state, targetId, { symbols: targetCards })
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.75)
+
+    const move = planBotMove(state)
+
+    expect(move).toMatchObject({
+      kind: 'action',
+      playerId: actorId,
+      options: { targetId, actorSymbolId: offered.id, targetSymbolId: targetCards[1].id },
+    })
+    state = move ? applyBotMove(state, move, NOW) : state
+    expect(getPlayer(state, actorId).symbols).toEqual([targetCards[1]])
+    random.mockRestore()
+  })
+})
+
+describe('legacy recipient-selected SWAP compatibility', () => {
+  it('chooses the strategically best return card when a legacy decision expires', () => {
     const game = controlledGame()
     const [actorId, targetId] = game.ids
     const swap = action('SWAP')
     const offered = symbolCards(['Sun'], 'timeout-offer')[0]
     const targetCards = symbolCards(['Wave', 'Wave', 'Leaf'], 'timeout-target')
-    let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
+    let state: GameState = {
+      ...game.state,
+      pendingDecision: {
+        id: 'legacy-swap-timeout',
+        kind: 'swap',
+        actorId,
+        targetId,
+        action: swap,
+        offeredCard: offered,
+        deadline: NOW + SWAP_DECISION_MS,
+      },
+    }
     state = setPlayer(state, targetId, { patterns: [pattern('P01')], symbols: targetCards })
-    state = beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)
 
     state = resolveSwapDecision(state, NOW + SWAP_DECISION_MS)
 
@@ -934,15 +1068,25 @@ describe('recipient-selected SWAP', () => {
     expect(getPlayer(state, targetId).symbols).toEqual([targetCards[0], targetCards[1], offered])
   })
 
-  it('lets a bot recipient resolve the pending decision', () => {
+  it('lets a bot recipient resolve a legacy pending decision', () => {
     const game = controlledGame()
     const [actorId, targetId] = game.ids
     const swap = action('SWAP')
     const offered = symbolCards(['Moon'], 'bot-swap-offer')[0]
     const targetCard = symbolCards(['Flame'], 'bot-swap-target')[0]
-    let state = setPlayer(game.state, actorId, { actions: [swap], symbols: [offered] })
+    let state: GameState = {
+      ...game.state,
+      pendingDecision: {
+        id: 'legacy-bot-swap',
+        kind: 'swap',
+        actorId,
+        targetId,
+        action: swap,
+        offeredCard: offered,
+        deadline: NOW + SWAP_DECISION_MS,
+      },
+    }
     state = setPlayer(state, targetId, { isBot: true, symbols: [targetCard] })
-    state = beginAction(state, actorId, swap.id, { targetId, actorSymbolId: offered.id }, NOW)
 
     const move = planBotMove(state)
     expect(move).toMatchObject({ kind: 'swap-response', playerId: targetId, card: targetCard })
@@ -952,7 +1096,148 @@ describe('recipient-selected SWAP', () => {
   })
 })
 
+describe('two-player Duel rules', () => {
+  it('keeps the original starter fixed and alternates one turn at a time', () => {
+    const game = controlledGame()
+    const [firstId, secondId] = game.ids
+    let state: GameState = {
+      ...game.state,
+      rulesMode: 'duel',
+      actionDeck: [action('PEEK'), action('DOUBLE PICK'), action('STEAL'), action('SWAP')],
+    }
+
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(secondId)
+    expect(state.round).toBe(1)
+
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(firstId)
+    expect(state.players[state.firstMove].id).toBe(firstId)
+    expect(state.round).toBe(2)
+    expect(state.players.every((player) => player.actions.length === 1)).toBe(true)
+
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(secondId)
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(firstId)
+    expect(state.players[state.firstMove].id).toBe(firstId)
+    expect(state.round).toBe(3)
+  })
+
+  it('keeps Classic First Move Token rotation unchanged for three players', () => {
+    const game = controlledGame(['Ada', 'Ben', 'Cy'])
+    const [firstId, secondId, thirdId] = game.ids
+    let state = endTurn(game.state)
+    expect(state.players[state.currentPlayer].id).toBe(secondId)
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(thirdId)
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(secondId)
+    expect(state.players[state.firstMove].id).toBe(secondId)
+    expect(state.players[state.currentPlayer].id).not.toBe(firstId)
+  })
+
+  it('resolves Alliance as a global Ceasefire, draws 1 Action, and blocks hostile Actions', () => {
+    const game = controlledGame()
+    const [ownerId, opponentId] = game.ids
+    const alliance = action('ALLIANCE')
+    const drawn = action('DOUBLE PICK')
+    const steal = action('STEAL')
+    let state: GameState = { ...game.state, rulesMode: 'duel', actionDeck: [drawn] }
+    state = setPlayer(state, ownerId, { actions: [alliance] })
+    state = setPlayer(state, opponentId, { actions: [steal], symbols: symbolCards(['Wave'], 'duel-steal') })
+
+    state = beginAction(state, ownerId, alliance.id, {}, NOW)
+
+    expect(state.duelCeasefire).toEqual({ ownerId, startedRound: 1 })
+    expect(getPlayer(state, ownerId).actions).toEqual([drawn])
+    expect(getPlayer(state, ownerId).proofs).toEqual([alliance])
+
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(opponentId)
+    expect(beginAction(state, opponentId, steal.id, { targetId: ownerId }, NOW + 1)).toBe(state)
+    state = endTurn(state)
+    expect(state.players[state.currentPlayer].id).toBe(ownerId)
+    expect(state.duelCeasefire).not.toBeNull()
+    state = endTurn(state)
+    expect(state.duelCeasefire).toBeNull()
+  })
+
+  it('allows Wait! or Protected to cancel Duel Alliance but never Reverse', () => {
+    const game = controlledGame()
+    const [ownerId, opponentId] = game.ids
+    const alliance = action('ALLIANCE')
+    const wait = action('WAIT!')
+    const protectedCard = action('PROTECTED')
+    const reverse = action('REVERSE')
+    let state: GameState = { ...game.state, rulesMode: 'duel', actionDeck: [action('PEEK')] }
+    state = setPlayer(state, ownerId, { actions: [alliance] })
+    state = setPlayer(state, opponentId, { actions: [wait, protectedCard, reverse] })
+
+    state = beginAction(state, ownerId, alliance.id, {}, NOW)
+    expect(cardTitles(eligibleReactionCards(state, opponentId))).toEqual(['PROTECTED', 'WAIT!'])
+    state = playReaction(state, opponentId, protectedCard.id, NOW + 1)
+
+    expect(state.duelCeasefire).toBeNull()
+    expect(getPlayer(state, ownerId).actions).toEqual([])
+    expect(getPlayer(state, ownerId).proofs).toEqual([])
+    expect(getPlayer(state, opponentId).proofs).toEqual([protectedCard])
+  })
+
+  it('unlocks Friendly Trade by converting during the owner\'s Ceasefire and consumes only Alliance proof', () => {
+    const game = controlledGame()
+    const [ownerId] = game.ids
+    const alliance = action('ALLIANCE')
+    const allianceDraw = action('PEEK')
+    const conversionDraw = action('DOUBLE PICK')
+    const symbols = symbolCards(['Wave', 'Leaf'], 'duel-friendly')
+    let state: GameState = {
+      ...game.state,
+      rulesMode: 'duel',
+      actionDeck: [allianceDraw, conversionDraw],
+    }
+    state = setPlayer(state, ownerId, {
+      actions: [alliance],
+      symbols,
+      patterns: [{ ...pattern('P12'), requirement: 'During your Alliance Ceasefire, convert 2 Symbols into 1 Action.' }],
+    })
+
+    state = beginAction(state, ownerId, alliance.id, {}, NOW)
+    state = convertSymbols(state, ownerId, symbols.map((card) => card.id))
+
+    expect(getPlayer(state, ownerId).milestones).toContain('DUEL_FRIENDLY_TRADE')
+    expect(canScore(getPlayer(state, ownerId), pattern('P12'))).toBe(true)
+    state = scorePattern({ ...state, step: 'score' }, ownerId, 'P12')
+
+    const owner = getPlayer(state, ownerId)
+    expect(owner.score).toBe(7)
+    expect(owner.proofs).toEqual([])
+    expect(owner.actions).toEqual([allianceDraw, conversionDraw])
+    expect(owner.milestones).not.toContain('DUEL_FRIENDLY_TRADE')
+    expect(state.actionDiscard).toContainEqual(alliance)
+  })
+})
+
 describe('Alliances', () => {
+  it('allows PROTECTED to block ALLIANCE while REVERSE remains unavailable', () => {
+    const game = controlledGame()
+    const [ownerId, partnerId] = game.ids
+    const allianceCard = action('ALLIANCE')
+    const protectedCard = action('PROTECTED')
+    const reverse = action('REVERSE')
+    let state = setPlayer(game.state, ownerId, { actions: [allianceCard] })
+    state = setPlayer(state, partnerId, { actions: [protectedCard, reverse] })
+
+    state = beginAction(state, ownerId, allianceCard.id, { targetId: partnerId }, NOW)
+
+    expect(cardTitles(eligibleReactionCards(state, partnerId))).toEqual(['PROTECTED'])
+    state = playReaction(state, partnerId, protectedCard.id, NOW + 1)
+    expect(state.alliances).toEqual([])
+    expect(getPlayer(state, ownerId).proofs).toEqual([])
+    expect(getPlayer(state, partnerId).proofs).toEqual([protectedCard])
+    expect(state.actionDiscard).toContainEqual(allianceCard)
+  })
+
   it('escrows one offered card, lets the recipient choose any return, and blocks a second trade', () => {
     const game = controlledGame()
     const [ownerId, partnerId] = game.ids
@@ -1155,6 +1440,8 @@ describe('round limits and room compatibility', () => {
     const legacy = {
       ...setPlayer(game.state, ownerId, { symbols: [offered] }),
       roundLimit: undefined,
+      rulesMode: undefined,
+      duelCeasefire: undefined,
       pendingDecision: undefined,
       peekViews: [{ viewerId: ownerId, targetId: partnerId }],
       alliances: [{
@@ -1173,6 +1460,8 @@ describe('round limits and room compatibility', () => {
     } as unknown as GameState
     const normalized = normalizeGameState(legacy)
     expect(normalized.roundLimit).toBeNull()
+    expect(normalized.rulesMode).toBe('classic')
+    expect(normalized.duelCeasefire).toBeNull()
     expect(normalized.pendingDecision).toBeNull()
     expect(normalized.alliances[0].proposal).toBeUndefined()
     expect(normalized.peekViews[0]).toMatchObject({ viewerId: ownerId, targetId: partnerId })

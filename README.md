@@ -1,32 +1,30 @@
-# React + TypeScript + Vite
+# MOSAIC Online
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Desktop-first digital implementation of the MOSAIC multiplayer card game.
 
-Currently, two official plugins are available:
+## Read Before Changing Anything
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+The current architecture, rules contract, protected assumptions, deployment state, and validation checklist are documented in [docs/APP_STATE.md](docs/APP_STATE.md).
 
-## React Compiler
+Future Codex chats should read that file and run `git status --short --branch` before editing.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Local Development
 
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+cp .env.example .env.local
+npm run dev -- --port 3000
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+Open [http://localhost:3000](http://localhost:3000).
+
+## Validation
+
+```bash
+npm test
+npm run lint
+npm run build
+git diff --check
+```
+
+Do not deploy or mutate the paired Supabase project unless the user explicitly requests that exact operation.

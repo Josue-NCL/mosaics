@@ -17,6 +17,7 @@ export type AudioPreferences = {
 export type AudioSymbol = 'Wave' | 'Leaf' | 'Moon' | 'Flame' | 'Sun'
 export type SoundName =
   | LegacySoundName
+  | 'titleAwakening'
   | 'invalid'
   | 'convert'
   | 'gameStart'
@@ -79,6 +80,12 @@ export const DEFAULT_AUDIO_PREFERENCES: AudioPreferences = {
 const SFX_ROOT = '/assets/audio/sfx'
 
 export const audioAssetManifest: Record<SoundName, CueConfig> = {
+  titleAwakening: {
+    files: [`${SFX_ROOT}/title-awakening.mp3`],
+    gain: 1.12,
+    cooldownMs: 1800,
+    duck: { level: 0.2, durationMs: 3400 },
+  },
   cardPick: { files: [`${SFX_ROOT}/card-pick-a.mp3`, `${SFX_ROOT}/card-pick-b.mp3`], gain: 0.72, cooldownMs: 42, playbackVariation: 0.025 },
   cardDrop: { files: [`${SFX_ROOT}/card-drop.mp3`], gain: 0.78, cooldownMs: 50, playbackVariation: 0.018 },
   cardLift: { files: [`${SFX_ROOT}/card-lift.mp3`], gain: 0.78, cooldownMs: 60, playbackVariation: 0.018 },
@@ -124,6 +131,7 @@ const MUSIC_ASSETS: Record<MusicTrackName, string> = {
 }
 
 const LEGACY_FALLBACK: Record<SoundName, LegacySoundName> = {
+  titleAwakening: 'turn',
   cardPick: 'cardPick', cardDrop: 'cardDrop', cardLift: 'cardLift', cardLand: 'cardLand',
   action: 'action', reaction: 'reaction', score: 'score', tick: 'tick', turn: 'turn', join: 'join',
   victory: 'victory', defeat: 'defeat', disconnect: 'disconnect', error: 'error', invalid: 'error',
@@ -233,7 +241,15 @@ function getSfxPlayer(path: string): Howl | null {
   if (!isBrowser()) return null
   const existing = sfxPlayers.get(path)
   if (existing) return existing
-  const player = new Howl({ src: [path], preload: true, pool: 4, volume: 1 })
+  const player = new Howl({
+    src: [path],
+    preload: true,
+    pool: 4,
+    volume: 1,
+    onload: publishAudioDebugState,
+    onplay: publishAudioDebugState,
+    onstop: publishAudioDebugState,
+  })
   sfxPlayers.set(path, player)
   return player
 }
@@ -242,6 +258,38 @@ function prepareSfx(): void {
   if (!isBrowser()) return
   const paths = [...new Set(Object.values(audioAssetManifest).flatMap((cue) => cue.files))]
   for (const path of paths) getSfxPlayer(path)
+}
+
+export function preloadAudio(): void {
+  prepareMusicTracks()
+  for (const path of audioAssetManifest.titleAwakening.files) getSfxPlayer(path)
+  publishAudioDebugState()
+}
+
+export function ensureSoundLoaded(name: SoundName, timeoutMs = 1400): Promise<boolean> {
+  if (!isBrowser()) return Promise.resolve(false)
+  const path = audioAssetManifest[name].files[0]
+  const player = getSfxPlayer(path)
+  if (!player) return Promise.resolve(false)
+  if (player.state() === 'loaded') return Promise.resolve(true)
+  if (player.state() === 'unloaded') player.load()
+
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (loaded: boolean) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timeout)
+      player.off('load', onLoad)
+      player.off('loaderror', onError)
+      resolve(loaded)
+    }
+    const onLoad = () => finish(true)
+    const onError = () => finish(false)
+    const timeout = window.setTimeout(() => finish(player.state() === 'loaded'), timeoutMs)
+    player.once('load', onLoad)
+    player.once('loaderror', onError)
+  })
 }
 
 export function unlockAudio(): Promise<void> {
@@ -297,6 +345,21 @@ export function playSound(name: SoundName): void {
     if (cue.duck) duckMusic(cue.duck.level, cue.duck.durationMs)
   } catch {
     playLegacySound(LEGACY_FALLBACK[name])
+  }
+}
+
+export function stopSound(name: SoundName, fadeMs = 160): void {
+  const cue = audioAssetManifest[name]
+  for (const file of cue.files) {
+    const player = sfxPlayers.get(file)
+    if (!player?.playing()) continue
+    const from = clampVolume(player.volume())
+    if (fadeMs <= 0) {
+      player.stop()
+      continue
+    }
+    player.fade(from, 0, fadeMs)
+    window.setTimeout(() => player.stop(), fadeMs + 20)
   }
 }
 
@@ -379,9 +442,14 @@ function fadeMusicTrack(track: MusicTrack, target: number, durationMs: number): 
 }
 
 export function getAudioDebugSnapshot() {
+  const titlePlayer = sfxPlayers.get(audioAssetManifest.titleAwakening.files[0])
   return {
     unlocked: audioUnlocked,
     duckLevel: musicDuckLevel,
+    titleAwakening: {
+      state: titlePlayer?.state() ?? 'unloaded',
+      playing: titlePlayer?.playing() ?? false,
+    },
     music: Object.fromEntries(
       ([...musicTracks.entries()] as Array<[MusicTrackName, MusicTrack]>).map(([name, track]) => [name, {
         state: track.howl.state(),

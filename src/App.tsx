@@ -60,17 +60,21 @@ import { createPortal } from 'react-dom'
 import './App.css'
 import {
   DEFAULT_AUDIO_PREFERENCES,
+  ensureSoundLoaded,
   getAudioPreferences,
   musicStateForSnapshot,
   playSound,
+  preloadAudio,
   setAudioPreferences,
   soundForSymbol,
+  stopSound,
   syncMusic,
   unlockAudio,
   type AudioPreferences,
 } from './audioDirector'
 import { applyBotMove, planBotMove } from './bot'
 import { TableAtmosphere } from './TableAtmosphere'
+import { TitleScreen, type TitleStage } from './TitleScreen'
 import {
   actionNeedsTarget,
   addBot,
@@ -79,6 +83,7 @@ import {
   allianceForPlayer,
   autoAdvanceTurn,
   beginAction,
+  canPlayActionCard,
   canScore,
   cancelTrade,
   consumePeekView,
@@ -92,6 +97,7 @@ import {
   playReaction,
   reclaimBotSeat,
   removeBot,
+  replacePattern,
   replacePlayersWithBots,
   resolvePending,
   resolveSwapDecision,
@@ -141,18 +147,36 @@ type CinematicEvent =
     counterPlayerName: string
   }
 type JoinSignalState = { id: number; playerName: string; isBot: boolean }
+type TurnCinematicState = { id: number; playerId: string; playerName: string; round: number; step: GameState['step'] }
+type DuelGuideMode = 'intro' | 'reference'
 type InspectorAnchor = { left: number; right: number; top: number; bottom: number }
 type InspectorState = { card: Card; pinned: boolean; anchor: InspectorAnchor }
 type PeekRevealState = { id: string; targetId: string; endsAt: number }
+type EntryStage = TitleStage | 'lobby'
 
 const phaseCopy: Record<GameState['step'], string> = {
   action: 'Play 1 Standard Action or continue',
   convert: 'Convert 2 Symbols or continue',
   market: 'Take a Symbol from the Market',
-  score: 'Score 1 Pattern or end your turn',
+  score: 'Score or replace 1 Pattern, or end your turn',
+}
+
+const phaseTimeline = [
+  { step: 'action', label: 'Action', asset: '/assets/ui/phase-action.webp' },
+  { step: 'convert', label: 'Convert', asset: '/assets/ui/phase-convert.webp' },
+  { step: 'market', label: 'Market', asset: '/assets/ui/phase-market.webp' },
+  { step: 'score', label: 'Score', asset: '/assets/ui/phase-score.webp' },
+] as const satisfies ReadonlyArray<{ step: GameState['step']; label: string; asset: string }>
+
+const phaseCinematicCopy: Record<GameState['step'], string> = {
+  action: 'Choose an Action',
+  convert: 'Convert Symbols',
+  market: 'Choose from the Market',
+  score: 'Complete the turn',
 }
 
 function App() {
+  const [entryStage, setEntryStage] = useState<EntryStage>('checking')
   const [room, setRoom] = useState<RoomSnapshot | null>(null)
   const [playerId, setPlayerId] = useState('')
   const [name, setName] = useState('Player')
@@ -166,7 +190,8 @@ function App() {
   const [audioPreferences, setAudioPreferencesState] = useState<AudioPreferences>(DEFAULT_AUDIO_PREFERENCES)
   const [now, setNow] = useState(Date.now())
   const [celebration, setCelebration] = useState(0)
-  const [turnSweep, setTurnSweep] = useState(0)
+  const [turnCinematic, setTurnCinematic] = useState<TurnCinematicState | null>(null)
+  const [duelGuideMode, setDuelGuideMode] = useState<DuelGuideMode | null>(null)
   const [dropBurst, setDropBurst] = useState<DropBurstState | null>(null)
   const [cinematic, setCinematic] = useState<CinematicEvent | null>(null)
   const [joinSignal, setJoinSignal] = useState<JoinSignalState | null>(null)
@@ -182,7 +207,9 @@ function App() {
   const roomRef = useRef<RoomSnapshot | null>(null)
   const lastStateRef = useRef<GameState | null>(null)
   const lastCountdownRef = useRef(0)
+  const turnCinematicTimeoutRef = useRef<number | null>(null)
   const resolvingRef = useRef(false)
+  const titleRunRef = useRef(0)
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 7 } }),
@@ -225,9 +252,43 @@ function App() {
   )?.id ?? state?.players.find((player) => !player.isBot)?.id
   const controlsBots = Boolean(state && botControllerId === playerId)
 
+  const showTurnCinematic = useCallback((snapshot: GameState) => {
+    if (snapshot.status !== 'playing') return
+    const player = currentPlayer(snapshot)
+    if (!player) return
+    playSound('turn')
+    setTurnCinematic({
+      id: Date.now(),
+      playerId: player.id,
+      playerName: player.name,
+      round: snapshot.round,
+      step: snapshot.step,
+    })
+  }, [])
+
+  const scheduleTurnCinematic = useCallback((snapshot: GameState, delay = 0) => {
+    if (turnCinematicTimeoutRef.current !== null) {
+      window.clearTimeout(turnCinematicTimeoutRef.current)
+    }
+    if (delay <= 0) {
+      showTurnCinematic(snapshot)
+      return
+    }
+    turnCinematicTimeoutRef.current = window.setTimeout(() => {
+      turnCinematicTimeoutRef.current = null
+      showTurnCinematic(snapshot)
+    }, delay)
+  }, [showTurnCinematic])
+
   useEffect(() => {
     roomRef.current = room
   }, [room])
+
+  useEffect(() => () => {
+    if (turnCinematicTimeoutRef.current !== null) {
+      window.clearTimeout(turnCinematicTimeoutRef.current)
+    }
+  }, [])
 
   useEffect(() => {
     setAudioPreferencesState(getAudioPreferences())
@@ -235,7 +296,11 @@ function App() {
     const savedName = localStorage.getItem('mosaic-player-name')
     if (savedName) setName(savedName)
     const code = new URLSearchParams(window.location.search).get('room')?.trim().toUpperCase() ?? ''
-    if (!code) return
+    if (!code) {
+      setEntryStage('title')
+      return
+    }
+    setEntryStage('lobby')
     setJoinCode(code)
     const savedPlayerId = localStorage.getItem(identityKey(code))
     if (!savedPlayerId) return
@@ -249,6 +314,7 @@ function App() {
   }, [])
 
   useEffect(() => {
+    preloadAudio()
     const activateAudio = () => {
       void unlockAudio()
     }
@@ -261,6 +327,10 @@ function App() {
   }, [])
 
   useEffect(() => {
+    if (!state?.roomCode && (entryStage === 'checking' || entryStage === 'title')) {
+      syncMusic({ scene: 'off', tension: false, endgame: false })
+      return
+    }
     syncMusic(musicStateForSnapshot({
       status: state?.status ?? 'lobby',
       scores: state?.players.map((player) => player.score) ?? [],
@@ -269,7 +339,13 @@ function App() {
       endTriggered: state?.endTriggered ?? false,
       hasPending: Boolean(state?.pending || state?.pendingDecision),
     }))
-  }, [state?.endTriggered, state?.pending, state?.pendingDecision, state?.players, state?.round, state?.roundLimit, state?.status])
+  }, [entryStage, state?.endTriggered, state?.pending, state?.pendingDecision, state?.players, state?.roomCode, state?.round, state?.roundLimit, state?.status])
+
+  useEffect(() => {
+    if (entryStage !== 'awakening') return undefined
+    const timeout = window.setTimeout(() => setEntryStage('lobby'), 1650)
+    return () => window.clearTimeout(timeout)
+  }, [entryStage])
 
   useEffect(() => {
     if (!state?.roomCode) return undefined
@@ -334,6 +410,7 @@ function App() {
 
       const gameStarted = previous.status === 'lobby' && state.status === 'playing'
       const roundChanged = state.round > previous.round
+      const turnChanged = state.status === 'playing' && (gameStarted || state.turnSerial > previous.turnSerial)
       const previousMarketIds = new Set(previous.market.map((card) => card.id))
       const replacedMarketCards = state.market.filter((card) => !previousMarketIds.has(card.id)).length
       const acquiredSymbol = state.players.map((player) => {
@@ -361,8 +438,18 @@ function App() {
           counterPlayerName: previous.players.find((player) => player.id === actionResolution.reaction?.playerId)?.name ?? 'A rival',
         }
         : null
+      const previousActor = previous.players[previous.currentPlayer]
+      const nextActor = state.players.find((player) => player.id === previousActor?.id)
+      const playedAction = previous.status === 'playing' && previous.step === 'action'
+        ? previousActor?.actions.find((card) =>
+          card.kind === 'Standard'
+          && card.title !== 'WILD SYMBOL'
+          && !nextActor?.actions.some((candidate) => candidate.id === card.id),
+        )
+        : undefined
 
       if (gameStarted) playSound('gameStart')
+      if (gameStarted && state.rulesMode === 'duel') setDuelGuideMode('intro')
       if (roundChanged) playSound('roundTransition')
       if (!gameStarted && replacedMarketCards >= 3) playSound('marketRefill')
       if (acquiredSymbol) {
@@ -430,32 +517,23 @@ function App() {
           card: reactionEvent.card,
           playerName: responder?.name ?? 'A player',
         })
-      } else {
-        const previousActor = previous.players[previous.currentPlayer]
-        const nextActor = state.players.find((player) => player.id === previousActor?.id)
-        const playedAction = previous.status === 'playing' && previous.step === 'action'
-          ? previousActor?.actions.find((card) =>
-            card.kind === 'Standard'
-            && card.title !== 'WILD SYMBOL'
-            && !nextActor?.actions.some((candidate) => candidate.id === card.id),
-          )
-          : undefined
-        if (playedAction) {
-          playSound('action')
-          setCinematic({
-            id: Date.now(),
-            kind: 'action',
-            card: playedAction,
-            playerName: previousActor.name,
-          })
-        } else if (!roundChanged && state.turnSerial > previous.turnSerial) {
-          playSound('turn')
-          setTurnSweep((value) => value + 1)
-        }
+      } else if (playedAction) {
+        playSound('action')
+        setCinematic({
+          id: Date.now(),
+          kind: 'action',
+          card: playedAction,
+          playerName: previousActor.name,
+        })
+      }
+
+      if (turnChanged && !(gameStarted && state.rulesMode === 'duel')) {
+        const delay = scoredPlayer ? 1850 : resolvedCounter ? 3450 : reactionEvent || playedAction ? 1500 : 0
+        scheduleTurnCinematic(state, delay)
       }
     }
     lastStateRef.current = state
-  }, [playerId, state])
+  }, [playerId, scheduleTurnCinematic, state])
 
   useEffect(() => {
     if (state?.status !== 'finished') {
@@ -481,6 +559,13 @@ function App() {
     const timeout = window.setTimeout(() => setCinematic(null), duration)
     return () => window.clearTimeout(timeout)
   }, [cinematic])
+
+  useEffect(() => {
+    if (!turnCinematic) return undefined
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const timeout = window.setTimeout(() => setTurnCinematic(null), reducedMotion ? 1100 : 1750)
+    return () => window.clearTimeout(timeout)
+  }, [turnCinematic])
 
   useEffect(() => {
     if (!joinSignal) return undefined
@@ -748,7 +833,7 @@ function App() {
       setNotice('WILD stays in your hand and is used automatically when you score.')
       return
     }
-    if (actionNeedsTarget(action)) {
+    if (actionNeedsTarget(state, action)) {
       setDraftAction(action)
       playSound('cardPick')
       return
@@ -819,7 +904,7 @@ function App() {
       && state.step === 'action'
       && !state.pending
       && !state.pendingDecision
-      && data.card.title !== 'WILD SYMBOL'
+      && canPlayActionCard(state, me, data.card)
   }
 
   function placeCard(data: DragCardData, dropId: DropTargetId): boolean {
@@ -901,21 +986,58 @@ function App() {
     playSound('cardLand')
   }
 
+  function beginTitle() {
+    if (entryStage !== 'title') return
+    const runId = titleRunRef.current + 1
+    titleRunRef.current = runId
+    setEntryStage('awakening')
+    void Promise.all([
+      unlockAudio(),
+      ensureSoundLoaded('titleAwakening', 1600),
+    ]).then(([, titleReady]) => {
+      if (titleRunRef.current !== runId) return
+      playSound(titleReady ? 'titleAwakening' : 'gameStart')
+    })
+  }
+
+  function skipTitle() {
+    if (entryStage !== 'awakening') return
+    titleRunRef.current += 1
+    stopSound('titleAwakening', 180)
+    stopSound('gameStart', 180)
+    setEntryStage('lobby')
+  }
+
   if (!state) {
     return (
-      <LobbyGate
-        name={name}
-        joinCode={joinCode}
-        notice={notice}
-        saving={saving}
-        online={isSupabaseConfigured}
-        audioPreferences={audioPreferences}
-        onNameChange={setName}
-        onCodeChange={setJoinCode}
-        onCreate={() => void createRoom()}
-        onJoin={() => void joinRoom()}
-        onAudioPreferences={updateAudioPreferences}
-      />
+      <div className={`entry-shell entry-${entryStage}`}>
+        <div
+          className="entry-lobby-layer"
+          aria-hidden={entryStage !== 'lobby'}
+          inert={entryStage !== 'lobby' ? true : undefined}
+        >
+          <LobbyGate
+            name={name}
+            joinCode={joinCode}
+            notice={notice}
+            saving={saving}
+            online={isSupabaseConfigured}
+            audioPreferences={audioPreferences}
+            onNameChange={setName}
+            onCodeChange={setJoinCode}
+            onCreate={() => void createRoom()}
+            onJoin={() => void joinRoom()}
+            onAudioPreferences={updateAudioPreferences}
+          />
+        </div>
+        {entryStage !== 'lobby' && (
+          <TitleScreen
+            stage={entryStage}
+            onBegin={beginTitle}
+            onSkip={skipTitle}
+          />
+        )}
+      </div>
     )
   }
 
@@ -939,6 +1061,9 @@ function App() {
 
   const reactionCards = eligibleReactionCards(state, playerId)
   const activePlayer = active ?? currentPlayer(state)
+  const responsePlayerIds = new Set(state.players
+    .filter((player) => eligibleReactionCards(state, player.id).length > 0)
+    .map((player) => player.id))
 
   return (
     <DndContext sensors={sensors} onDragStart={handleDragStart} onDragCancel={() => setActiveDrag(null)} onDragEnd={handleDragEnd}>
@@ -951,10 +1076,13 @@ function App() {
         <TopBar
           state={state}
           active={activePlayer}
+          isMyTurn={isMyTurn}
+          responseNeeded={reactionCards.length > 0}
           online={isSupabaseConfigured}
           audioPreferences={audioPreferences}
           onCopy={() => void copyInvite()}
           onLeave={leaveTable}
+          onOpenDuelRules={() => setDuelGuideMode('reference')}
           onAudioPreferences={updateAudioPreferences}
         />
 
@@ -982,6 +1110,7 @@ function App() {
                 onlinePlayerIds={onlinePlayerSet}
                 presenceSynced={presenceSynced}
                 botThinkingId={botThinkingId}
+                responsePlayerIds={responsePlayerIds}
               />
               <div className="play-surface">
                 <Board
@@ -1021,6 +1150,11 @@ function App() {
                     onInspect={(card, rect) => inspectCard(card, rect)}
                     onInspectEnd={stopInspecting}
                     onPin={(card, rect) => inspectCard(card, rect, true)}
+                    onReplace={(patternId) => {
+                      commit((current) => replacePattern(current, playerId, patternId))
+                      setPickedCard(null)
+                      playSound('cardDrop')
+                    }}
                   />
                   <HandRail
                     state={state}
@@ -1095,7 +1229,21 @@ function App() {
         ) : null}
 
         {state.status === 'finished' && outcomeReady ? <WinnerDialog state={state} me={me} onLeave={leaveTable} /> : null}
-        {cinematic ? <CardCinematic event={cinematic} /> : null}
+        {cinematic
+          ? <CardCinematic event={cinematic} />
+          : turnCinematic
+            ? <TurnCinematic key={turnCinematic.id} cue={turnCinematic} isMine={turnCinematic.playerId === playerId} playerIndex={state.players.findIndex((player) => player.id === turnCinematic.playerId)} />
+            : null}
+        {duelGuideMode ? (
+          <DuelRulesGuide
+            intro={duelGuideMode === 'intro'}
+            onClose={() => {
+              const intro = duelGuideMode === 'intro'
+              setDuelGuideMode(null)
+              if (intro) scheduleTurnCinematic(state)
+            }}
+          />
+        ) : null}
         {peekReveal && peekTarget ? <PeekReveal player={peekTarget} countdown={peekCountdown} /> : null}
         {joinSignal && state.status === 'lobby' ? <JoinSignal signal={joinSignal} /> : null}
         {alonePromptKey && alonePromptKey === aloneCandidateKey ? (
@@ -1113,7 +1261,6 @@ function App() {
           />
         ) : null}
         {celebration ? <ScoreBurst key={`score-${celebration}`} /> : null}
-        {turnSweep ? <TurnSweep key={`turn-${turnSweep}`} isMine={activePlayer.id === playerId} playerName={activePlayer.name} /> : null}
         {dropBurst ? <DropBurst key={`drop-${dropBurst.id}`} burst={dropBurst} /> : null}
         {inspector && typeof document !== 'undefined'
           ? createPortal(<CardInspector inspector={inspector} onClose={() => setInspector(null)} />, document.body)
@@ -1194,12 +1341,27 @@ function LobbyGate(props: {
 function TopBar(props: {
   state: GameState
   active: Player
+  isMyTurn: boolean
+  responseNeeded: boolean
   online: boolean
   audioPreferences: AudioPreferences
   onCopy: () => void
   onLeave: () => void
+  onOpenDuelRules: () => void
   onAudioPreferences: (preferences: AudioPreferences) => void
 }) {
+  const turnTitle = props.state.status !== 'playing'
+    ? 'Waiting room'
+    : props.responseNeeded
+      ? 'Your reaction'
+      : props.isMyTurn
+        ? 'Your turn'
+        : `${props.active?.name ?? 'Waiting'}'s turn`
+  const turnDetail = props.responseNeeded
+    ? 'Play a Reaction or pass'
+    : props.state.status === 'playing'
+      ? phaseCopy[props.state.step]
+      : 'Waiting for players'
   return (
     <header className="topbar">
       <div className="compact-wordmark">
@@ -1210,9 +1372,14 @@ function TopBar(props: {
         <span>Room</span><strong>{props.state.roomCode}</strong><Copy />
       </button>
       <div className="top-stat"><span>Round</span><strong>{props.state.round}{props.state.roundLimit ? ` / ${props.state.roundLimit}` : ''}</strong></div>
-      <div className="top-stat active-player"><span>Active player</span><strong>{props.active?.name ?? 'Waiting'}</strong></div>
-      <div className="top-stat turn-phase"><span>Turn phase</span><strong>{props.state.status === 'playing' ? phaseCopy[props.state.step] : 'Waiting for players'}</strong></div>
+      <div className={`turn-status ${props.isMyTurn ? 'mine' : ''} ${props.responseNeeded ? 'response' : ''}`} aria-live="polite">
+        <span>{turnTitle}</span>
+        <strong>{turnDetail}</strong>
+      </div>
       <div className="top-actions">
+        {props.state.status === 'playing' && props.state.rulesMode === 'duel' ? (
+          <button className="duel-rules-button" onClick={props.onOpenDuelRules}><Swords /> Duel Rules</button>
+        ) : null}
         <span className={`online-dot ${props.online ? 'connected' : ''}`} title={props.online ? 'Online' : 'Local'} />
         <AudioControl preferences={props.audioPreferences} onChange={props.onAudioPreferences} />
         <button className="icon-button" onClick={props.onLeave} title="Leave table"><LogOut /></button>
@@ -1301,6 +1468,9 @@ function WaitingRoom(props: {
       <div className="waiting-board">
         <div className="waiting-crest"><Users /></div>
         <h2>{props.state.players.length}/4 players at the table</h2>
+        {props.state.players.length === 2 ? (
+          <div className="duel-lobby-banner"><Swords /><span><strong>2 Players — Duel Rules</strong>Fixed turns and Duel card text will be used.</span></div>
+        ) : null}
         <div className="seated-players">
           {props.state.players.map((player, index) => {
             const online = player.isBot || !props.presenceSynced || props.onlinePlayerIds.has(player.id)
@@ -1360,6 +1530,7 @@ function PlayerRail(props: {
   onlinePlayerIds: Set<string>
   presenceSynced: boolean
   botThinkingId: string
+  responsePlayerIds: Set<string>
 }) {
   return (
     <aside className="player-rail">
@@ -1369,9 +1540,11 @@ function PlayerRail(props: {
           const alliance = allianceForPlayer(props.state, player.id)
           const online = player.isBot || !props.presenceSynced || props.onlinePlayerIds.has(player.id)
           const thinking = props.botThinkingId === player.id
+          const active = props.active.id === player.id
+          const responseNeeded = props.responsePlayerIds.has(player.id)
           return (
             <div
-              className={`player-tile ${props.active.id === player.id ? 'active' : ''} ${props.me.id === player.id ? 'self' : ''} ${player.isBot ? 'bot' : ''} ${online ? 'online' : 'offline'} ${thinking ? 'thinking' : ''}`}
+              className={`player-tile ${active ? 'active' : ''} ${responseNeeded ? 'response-needed' : ''} ${props.me.id === player.id ? 'self' : ''} ${player.isBot ? 'bot' : ''} ${online ? 'online' : 'offline'} ${thinking ? 'thinking' : ''}`}
               key={player.id}
             >
               <div className="player-emblem" style={{ backgroundPosition: `${index * 23}% ${index * 17}%` }} />
@@ -1381,11 +1554,13 @@ function PlayerRail(props: {
                 <small className="player-presence">
                   {thinking ? 'Choosing a move' : player.isBot ? 'AI controlled' : online ? 'Online' : 'Disconnected'}
                 </small>
+                {active ? <small className="turn-marker active-marker">Active turn</small> : null}
+                {responseNeeded ? <small className="turn-marker response-marker">Response needed</small> : null}
                 <div className="progress-pips" aria-label={`${player.completed.length} completed patterns`}>
                   {Array.from({ length: 5 }, (_, pip) => <i className={pip < player.completed.length ? 'filled' : ''} key={pip} />)}
                 </div>
               </div>
-              <div className="player-score">{player.isBot ? <Cpu /> : index === props.state.firstMove ? <Crown /> : alliance ? <Handshake /> : !online ? <WifiOff /> : null}<strong>{player.score}</strong></div>
+              <div className="player-score">{player.isBot ? <Cpu /> : props.state.rulesMode === 'classic' && index === props.state.firstMove ? <Crown /> : alliance ? <Handshake /> : !online ? <WifiOff /> : null}<strong>{player.score}</strong></div>
             </div>
           )
         })}
@@ -1430,7 +1605,7 @@ function Board(props: {
   const reactionIds = new Set(props.reactionCards.map((card) => card.id))
   const validPlayCandidate = Boolean(candidate && (
     playMode === 'action'
-      ? candidate.kind === 'action' && candidate.card.deck === 'Action' && candidate.card.kind === 'Standard' && candidate.card.title !== 'WILD SYMBOL'
+      ? candidate.kind === 'action' && candidate.card.deck === 'Action' && canPlayActionCard(props.state, props.me, candidate.card)
       : playMode === 'reaction'
         ? candidate.kind === 'action' && candidate.card.deck === 'Action' && reactionIds.has(candidate.card.id)
         : playMode === 'score'
@@ -1452,15 +1627,33 @@ function Board(props: {
   const tapLabel = candidate && validPlayCandidate
     ? candidate.card.deck === 'Pattern' ? `Score ${candidate.card.title}` : `Play ${candidate.card.title}`
     : undefined
+  const activePhaseIndex = phaseTimeline.findIndex((phase) => phase.step === props.state.step)
+  const phaseProgress = activePhaseIndex / (phaseTimeline.length - 1) * 100
   return (
     <section className="board">
       <TableAtmosphere />
-      <div className="phase-ribbon">
-        <div className="phase-steps">
-          {(['action', 'convert', 'market', 'score'] as const).map((step, index) => (
-            <span className={`${props.state.step === step ? 'active' : ''}`} key={step}>{index + 1}<em>{step}</em></span>
-          ))}
-        </div>
+      <div className={`phase-ribbon ${props.isMyTurn ? 'phase-local' : 'phase-observing'}`}>
+        <ol
+          className="phase-steps"
+          aria-label="Turn phases"
+          style={{ '--phase-progress': `${phaseProgress}%` } as CSSProperties}
+        >
+          {phaseTimeline.map((phase, index) => {
+            const status = index < activePhaseIndex ? 'completed' : index === activePhaseIndex ? 'active' : 'upcoming'
+            return (
+              <li className={`phase-step ${status}`} aria-current={status === 'active' ? 'step' : undefined} key={phase.step}>
+                <span className="phase-medallion" aria-hidden="true">
+                  <img src={phase.asset} alt="" />
+                  <span>{index + 1}</span>
+                </span>
+                <span className="phase-step-copy">
+                  <small>Phase {index + 1}</small>
+                  <strong>{phase.label}</strong>
+                </span>
+              </li>
+            )
+          })}
+        </ol>
         <strong>{props.isMyTurn ? phaseCopy[props.state.step] : `${props.active.name}'s turn`}</strong>
         {props.isMyTurn && props.state.step !== 'market' ? (
           <button className="button phase-button" disabled={props.saving} onClick={props.onAdvance}>
@@ -1558,8 +1751,10 @@ function PatternRack(props: {
   onInspect: (card: Card, rect: DOMRect) => void
   onInspectEnd: () => void
   onPin: (card: Card, rect: DOMRect) => void
+  onReplace: (patternId: string) => void
 }) {
   const canFinish = props.isMyTurn && props.state.step === 'score' && !props.state.pending && !props.state.pendingDecision && !props.saving
+  const canReplace = canFinish && props.state.patternDeck.length > 0
   const readyPatterns = props.me.patterns.filter((pattern) => canScore(props.me, pattern)).length
   return (
     <section className={`pattern-rack ${canFinish ? 'available' : ''}`}>
@@ -1568,23 +1763,29 @@ function PatternRack(props: {
         {props.me.patterns.map((pattern) => {
           const ready = canScore(props.me, pattern)
           return (
-            <DraggableCard
-              key={pattern.id}
-              id={`pattern-${pattern.id}`}
-              data={{ kind: 'pattern', card: pattern }}
-              disabled={!canFinish || !ready}
-              selected={props.pickedCard?.card.id === pattern.id}
-              onInspect={props.onInspect}
-              onInspectEnd={props.onInspectEnd}
-              onPin={props.onPin}
-            >
-              <PatternCardView
-                card={pattern}
-                ready={ready}
+            <div className="pattern-slot" key={pattern.id}>
+              <DraggableCard
+                id={`pattern-${pattern.id}`}
+                data={{ kind: 'pattern', card: pattern }}
                 disabled={!canFinish || !ready}
-                onClick={() => props.onPickCard({ kind: 'pattern', card: pattern })}
-              />
-            </DraggableCard>
+                selected={props.pickedCard?.card.id === pattern.id}
+                onInspect={props.onInspect}
+                onInspectEnd={props.onInspectEnd}
+                onPin={props.onPin}
+              >
+                <PatternCardView
+                  card={pattern}
+                  ready={ready}
+                  disabled={!canFinish || !ready}
+                  onClick={() => props.onPickCard({ kind: 'pattern', card: pattern })}
+                />
+              </DraggableCard>
+              {canReplace ? (
+                <button className="replace-pattern-button" onClick={() => props.onReplace(pattern.id)}>
+                  <RefreshCw /> Replace · ends turn
+                </button>
+              ) : null}
+            </div>
           )
         })}
       </div>
@@ -1667,7 +1868,7 @@ function HandRail(props: {
               )
             }
             const card = entry.card
-            const standardPlayable = canAct && card.kind === 'Standard' && card.title !== 'WILD SYMBOL'
+            const standardPlayable = canAct && canPlayActionCard(props.state, props.me, card)
             const reactionPlayable = card.kind === 'Reaction' && legalReactionIds.has(card.id)
             const playable = standardPlayable || reactionPlayable
             return (
@@ -1931,6 +2132,7 @@ function PeekReveal({ player, countdown }: { player: Player; countdown: number }
 function ActionDialog(props: { action: ActionCard; state: GameState; me: Player; onClose: () => void; onConfirm: (options: ActionOptions) => void }) {
   const [targetId, setTargetId] = useState('')
   const [actorSymbolId, setActorSymbolId] = useState('')
+  const [targetSymbolId, setTargetSymbolId] = useState('')
   const targets = props.state.players.filter((player) => {
     if (player.id === props.me.id) return false
     if (props.action.title === 'STEAL') return player.symbols.length > 0
@@ -1941,7 +2143,11 @@ function ActionDialog(props: { action: ActionCard; state: GameState; me: Player;
   const automaticTarget = props.state.players.length === 2 && targets.length === 1 ? targets[0] : undefined
   const effectiveTargetId = automaticTarget?.id ?? targetId
   const target = targets.find((player) => player.id === effectiveTargetId)
-  const valid = Boolean(effectiveTargetId) && (props.action.title !== 'SWAP' || Boolean(actorSymbolId))
+  const automaticTargetSymbol = props.action.title === 'SWAP' && target?.symbols.length === 1 ? target.symbols[0] : undefined
+  const effectiveTargetSymbolId = automaticTargetSymbol?.id ?? targetSymbolId
+  const valid = Boolean(effectiveTargetId) && (props.action.title !== 'SWAP' || (
+    Boolean(actorSymbolId) && Boolean(effectiveTargetSymbolId) && target?.symbols.some((card) => card.id === effectiveTargetSymbolId)
+  ))
   return (
     <div className="modal-scrim" onMouseDown={(event) => {
       if (event.target === event.currentTarget) props.onClose()
@@ -1957,6 +2163,7 @@ function ActionDialog(props: { action: ActionCard; state: GameState; me: Player;
             <label className="field-label">Target player
               <select value={targetId} onChange={(event) => {
                 setTargetId(event.target.value)
+                setTargetSymbolId('')
               }}>
                 <option value="">Choose a player</option>
                 {targets.map((player) => <option value={player.id} key={player.id}>{player.name}</option>)}
@@ -1967,10 +2174,31 @@ function ActionDialog(props: { action: ActionCard; state: GameState; me: Player;
             <div className="swap-picker">
               <div><strong>Your offer</strong>{props.me.symbols.map((card) => <button className={`tiny-symbol ${actorSymbolId === card.id ? 'selected' : ''}`} key={card.id} onClick={() => setActorSymbolId(card.id)}><span className={symbolClass[card.title]}>{symbolGlyph[card.title]}</span>{card.title}</button>)}</div>
               <RefreshCw />
-              <div className="swap-recipient-copy"><strong>{target?.name ?? 'Recipient'} chooses</strong><p>After Reactions resolve, they choose any one of their Symbols to return.</p></div>
+              <div className="swap-hidden-picker">
+                <strong>{target ? `Choose from ${target.name}` : 'Choose a target first'}</strong>
+                <div className="swap-hidden-cards" aria-label={target ? `${target.name}'s face-down Symbols` : 'No target selected'}>
+                  {target?.symbols.map((card, index) => (
+                    <button
+                      type="button"
+                      className={`swap-hidden-card ${effectiveTargetSymbolId === card.id ? 'selected' : ''}`}
+                      aria-label={`Face-down Symbol ${index + 1}`}
+                      aria-pressed={effectiveTargetSymbolId === card.id}
+                      key={card.id}
+                      onClick={() => setTargetSymbolId(card.id)}
+                    >
+                      <span>{index + 1}</span>
+                    </button>
+                  ))}
+                </div>
+                <p>Symbol identities stay hidden.</p>
+              </div>
             </div>
           ) : null}
-          <button className="button primary-button" disabled={!valid} onClick={() => props.onConfirm({ targetId: effectiveTargetId, actorSymbolId })}>
+          <button className="button primary-button" disabled={!valid} onClick={() => props.onConfirm({
+            targetId: effectiveTargetId,
+            actorSymbolId,
+            targetSymbolId: effectiveTargetSymbolId,
+          })}>
             <Swords /> Play {props.action.title}
           </button>
         </div>
@@ -2066,6 +2294,26 @@ function CardCinematic({ event }: { event: CinematicEvent }) {
   )
 }
 
+function DuelRulesGuide({ intro, onClose }: { intro: boolean; onClose: () => void }) {
+  return (
+    <div className="modal-scrim duel-guide-scrim">
+      <section className="duel-guide" role="dialog" aria-modal="true" aria-labelledby="duel-guide-title">
+        <div className="duel-guide-seal"><Swords /></div>
+        <span>Two-player game</span>
+        <h2 id="duel-guide-title">Duel Rules</h2>
+        <p>Both players use the same cards and artwork, with these Duel-specific rules.</p>
+        <div className="duel-guide-rules">
+          <article><strong>Fixed turns</strong><span>The starting player opens every round. Turns always alternate one at a time.</span></article>
+          <article><strong>Alliance — Ceasefire</strong><span>Draw 1 Action. Neither player may play Steal, Swap, or Peek through the end of your next turn. Wait! or Protected can cancel it.</span></article>
+          <article><strong>Friendly Trade — 7 points</strong><span>During your Alliance Ceasefire, convert 2 Symbols into 1 Action. The Alliance proof is spent when this Pattern scores.</span></article>
+          <article><strong>Pattern replacement</strong><span>During Score, replace either Pattern to draw another. Replacing immediately ends your turn.</span></article>
+        </div>
+        <button className="button primary-button" onClick={onClose}><Play /> {intro ? 'Begin duel' : 'Back to table'}</button>
+      </section>
+    </div>
+  )
+}
+
 function JoinSignal({ signal }: { signal: JoinSignalState }) {
   return (
     <div className={`join-signal ${signal.isBot ? 'bot' : ''}`} role="status">
@@ -2140,9 +2388,10 @@ function SymbolCardView(props: { card: SymbolCard; variant: 'market' | 'hand'; s
 
 function PatternCardView(props: { card: PatternCard; ready: boolean; disabled: boolean; onClick?: () => void }) {
   const compactTitle = props.card.title.length >= 9
+  const duelVariant = props.card.id === 'P12' && props.card.requirement.includes('Ceasefire')
   return (
     <button
-      className={`pattern-card pattern-${props.card.kind.toLowerCase()} ${compactTitle ? 'compact-title' : ''} ${props.ready ? 'ready' : ''}`}
+      className={`pattern-card pattern-${props.card.kind.toLowerCase()} ${compactTitle ? 'compact-title' : ''} ${props.ready ? 'ready' : ''} ${duelVariant ? 'duel-variant' : ''}`}
       disabled={props.disabled}
       onClick={(event) => {
         event.stopPropagation()
@@ -2152,6 +2401,7 @@ function PatternCardView(props: { card: PatternCard; ready: boolean; disabled: b
       style={cardArtStyle('/assets/cards/pattern-base.webp')}
     >
       <span className="pattern-id">{props.card.id}</span>
+      {duelVariant ? <span className="duel-card-ribbon">Duel</span> : null}
       <div className="pattern-title">
         <small>{patternKindLabel[props.card.kind]}</small>
         <h3>{props.card.title}</h3>
@@ -2179,9 +2429,10 @@ function ActionCardView({ card, playable, onClick }: { card: ActionCard; playabl
     ? '/assets/cards/reaction-wait.webp'
     : specificArt ?? genericFrame
   const showGeneratedArtwork = Boolean(generatedIllustration) && !specificArt && !reactionSpecific
+  const duelVariant = card.title === 'ALLIANCE' && card.text.includes('Ceasefire')
   return (
     <button
-      className={`action-card ${reaction ? 'reaction' : ''} ${playable ? 'playable' : ''} ${specificArt || reactionSpecific ? 'specific-art' : 'generated-art'}`}
+      className={`action-card ${reaction ? 'reaction' : ''} ${playable ? 'playable' : ''} ${specificArt || reactionSpecific ? 'specific-art' : 'generated-art'} ${duelVariant ? 'duel-variant' : ''}`}
       onClick={(event) => {
         event.stopPropagation()
         onClick?.()
@@ -2189,6 +2440,7 @@ function ActionCardView({ card, playable, onClick }: { card: ActionCard; playabl
       aria-label={`${card.title}. ${card.text}`}
       style={cardArtStyle(art)}
     >
+      {duelVariant ? <span className="duel-card-ribbon">Duel</span> : null}
       {showGeneratedArtwork ? (
         <div className="action-live-art" aria-hidden="true">
           <small>{reaction ? 'Reaction' : 'Action'}</small>
@@ -2422,11 +2674,23 @@ function ScoreBurst() {
   )
 }
 
-function TurnSweep({ isMine, playerName }: { isMine: boolean; playerName: string }) {
+function TurnCinematic({ cue, isMine, playerIndex }: { cue: TurnCinematicState; isMine: boolean; playerIndex: number }) {
   return (
-    <div className={`turn-sweep ${isMine ? 'mine' : ''}`} aria-live="polite">
-      <span>{isMine ? 'Your turn' : `${playerName}'s turn`}</span>
-    </div>
+    <section className={`turn-cinematic ${isMine ? 'mine' : ''}`} role="status" aria-live="assertive">
+      <div className="turn-cinematic-vignette" />
+      <div className="turn-cinematic-rays" aria-hidden="true" />
+      <div className="turn-cinematic-particles" aria-hidden="true">
+        {Array.from({ length: 18 }, (_, index) => <i style={{ '--i': index } as CSSProperties} key={index} />)}
+      </div>
+      <div className="turn-cinematic-emblem" style={{ backgroundPosition: `${Math.max(0, playerIndex) * 23}% ${Math.max(0, playerIndex) * 17}%` }}>
+        <span>{Math.max(0, playerIndex) + 1}</span>
+      </div>
+      <div className="turn-cinematic-copy">
+        <small>Round {cue.round}</small>
+        <strong>{isMine ? 'Your turn' : `${cue.playerName}'s turn`}</strong>
+        <span>{phaseCinematicCopy[cue.step]}</span>
+      </div>
+    </section>
   )
 }
 

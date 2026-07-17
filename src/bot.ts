@@ -5,6 +5,7 @@ import {
   autoAdvanceTurn,
   beginAction,
   bestExchangeCard,
+  canPlayActionCard,
   canScore,
   convertSymbols,
   currentPlayer,
@@ -120,7 +121,7 @@ export function planBotMove(state: GameState): BotMove | null {
 
   if (state.step === 'action') {
     const actions = bot.actions
-      .filter((card) => card.kind === 'Standard' && card.title !== 'WILD SYMBOL')
+      .filter((card) => canPlayActionCard(state, bot, card))
       .sort((left, right) => actionPriority[right.title] - actionPriority[left.title])
     for (const card of actions) {
       const options = botActionOptions(state, bot, card)
@@ -163,7 +164,7 @@ export function applyBotMove(state: GameState, move: BotMove, now = Date.now()):
 }
 
 function botActionOptions(state: GameState, bot: Player, action: ActionCard): ActionOptions | null {
-  if (!actionNeedsTarget(action)) return {}
+  if (!actionNeedsTarget(state, action)) return {}
   const opponents = state.players.filter((player) => player.id !== bot.id)
 
   if (action.title === 'STEAL') {
@@ -175,8 +176,9 @@ function botActionOptions(state: GameState, bot: Player, action: ActionCard): Ac
   if (action.title === 'SWAP') {
     const actorCard = leastUsefulSymbol(bot)
     const target = opponents.find((player) => player.symbols.length > 0)
-    return actorCard && target
-      ? { targetId: target.id, actorSymbolId: actorCard.id }
+    const targetCard = target?.symbols[Math.floor(Math.random() * target.symbols.length)]
+    return actorCard && target && targetCard
+      ? { targetId: target.id, actorSymbolId: actorCard.id, targetSymbolId: targetCard.id }
       : null
   }
 

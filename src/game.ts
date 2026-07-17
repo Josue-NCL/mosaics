@@ -30,6 +30,8 @@ export type ActionCard = {
 }
 export type Card = SymbolCard | PatternCard | ActionCard
 export type RoundLimit = 6 | 8 | 10 | null
+export type RulesMode = 'classic' | 'duel'
+export type PlayerMilestone = 'FRIENDLY_TRADE' | 'DUEL_FRIENDLY_TRADE'
 
 export type Player = {
   id: string
@@ -42,7 +44,7 @@ export type Player = {
   patterns: PatternCard[]
   completed: PatternCard[]
   proofs: ActionCard[]
-  milestones: Array<'FRIENDLY_TRADE'>
+  milestones: PlayerMilestone[]
 }
 
 export type ActionOptions = {
@@ -88,6 +90,11 @@ export type Alliance = {
   proposal?: TradeProposal
 }
 
+export type DuelCeasefire = {
+  ownerId: string
+  startedRound: number
+}
+
 export type PeekView = {
   id: string
   viewerId: string
@@ -119,12 +126,14 @@ export type GameState = {
   firstMove: number
   round: number
   roundLimit: RoundLimit
+  rulesMode: RulesMode
   turnSerial: number
   step: 'action' | 'convert' | 'market' | 'score'
   picksRemaining: number
   pending: PendingEvent | null
   pendingDecision: SwapDecision | null
   alliances: Alliance[]
+  duelCeasefire: DuelCeasefire | null
   peekViews: PeekView[]
   endTriggered: boolean
   endReason?: string
@@ -135,6 +144,8 @@ export type GameState = {
 export const REACTION_WINDOW_MS = 6500
 export const SWAP_DECISION_MS = 12_000
 export const symbols: SymbolName[] = ['Wave', 'Leaf', 'Moon', 'Flame', 'Sun']
+export const DUEL_ALLIANCE_TEXT = 'Draw 1 Action. Ceasefire: neither player may play STEAL, SWAP, or PEEK through the end of your next turn.'
+export const DUEL_FRIENDLY_TRADE_REQUIREMENT = 'During your Alliance Ceasefire, convert 2 Symbols into 1 Action.'
 
 export const symbolGlyph: Record<SymbolName, string> = {
   Wave: '≈',
@@ -154,7 +165,7 @@ export const symbolClass: Record<SymbolName, string> = {
 
 const actionSpecs: Array<[ActionName, number, 'Standard' | 'Reaction', string]> = [
   ['STEAL', 3, 'Standard', 'Take 1 random Symbol Card from another player.'],
-  ['SWAP', 2, 'Standard', 'Offer 1 Symbol to another player. They choose the Symbol returned.'],
+  ['SWAP', 2, 'Standard', 'Exchange 1 Symbol with 1 face-down Symbol you choose from another player.'],
   ['PEEK', 1, 'Standard', "Look at another player's Symbol and Action cards."],
   ['MARKET REFRESH', 2, 'Standard', 'Discard the Market and reveal 5 new Symbols.'],
   ['WILD SYMBOL', 2, 'Standard', 'Hold this card. It counts as any Symbol when scoring.'],
@@ -162,8 +173,8 @@ const actionSpecs: Array<[ActionName, number, 'Standard' | 'Reaction', string]> 
   ['DOUBLE PICK', 1, 'Standard', 'Take 2 Symbols from the Market instead of 1.'],
   ['WAIT!', 2, 'Reaction', 'Cancel an Action Card, including another Reaction.'],
   ['MINE!', 1, 'Reaction', 'Take the Market Symbol another player selected.'],
-  ['PROTECTED', 1, 'Reaction', "Prevent another player's Action from affecting you."],
-  ['REVERSE', 1, 'Reaction', 'Send an Action that affects you back to its player.'],
+  ['PROTECTED', 1, 'Reaction', 'Block STEAL, SWAP, PEEK, or ALLIANCE when it targets you.'],
+  ['REVERSE', 1, 'Reaction', 'Send STEAL or PEEK back to the player who used it.'],
 ]
 
 export const patternCards: PatternCard[] = [
@@ -226,12 +237,14 @@ export function createLobby(playerName: string): { state: GameState; playerId: s
       firstMove: 0,
       round: 1,
       roundLimit: null,
+      rulesMode: 'classic',
       turnSerial: 1,
       step: 'action',
       picksRemaining: 1,
       pending: null,
       pendingDecision: null,
       alliances: [],
+      duelCeasefire: null,
       peekViews: [],
       endTriggered: false,
       winnerIds: [],
@@ -328,9 +341,14 @@ export function reclaimBotSeat(state: GameState, playerId: string): GameState {
 export function startGame(state: GameState): GameState {
   if (state.status !== 'lobby' || state.players.length < 2 || state.players.length > 4) return state
   const decks = buildDecks()
+  const rulesMode: RulesMode = state.players.length === 2 ? 'duel' : 'classic'
   const symbolDeck = shuffle(decks.symbolDeck)
-  const patternDeck = shuffle(decks.patternDeck)
-  const actionDeck = shuffle(decks.actionDeck)
+  const patternDeck = shuffle(decks.patternDeck.map((card) => rulesMode === 'duel' && card.id === 'P12'
+    ? { ...card, requirement: DUEL_FRIENDLY_TRADE_REQUIREMENT }
+    : card))
+  const actionDeck = shuffle(decks.actionDeck.map((card) => rulesMode === 'duel' && card.title === 'ALLIANCE'
+    ? { ...card, text: DUEL_ALLIANCE_TEXT }
+    : card))
   const players = state.players.map((player) => ({
     ...player,
     patterns: patternDeck.splice(0, 2),
@@ -349,17 +367,21 @@ export function startGame(state: GameState): GameState {
     firstMove: 0,
     round: 1,
     roundLimit: state.roundLimit,
+    rulesMode,
     turnSerial: 1,
     step: 'action',
     picksRemaining: 1,
     pending: null,
     pendingDecision: null,
     alliances: [],
+    duelCeasefire: null,
     peekViews: [],
     endTriggered: false,
     endReason: undefined,
     winnerIds: [],
-    log: addLog(state, `${players[0].name} takes the First Move Token. The game begins.`),
+    log: addLog(state, rulesMode === 'duel'
+      ? `${players[0].name} opens the Duel. Fixed alternating turns begin.`
+      : `${players[0].name} takes the First Move Token. The game begins.`),
   }
 }
 
@@ -367,8 +389,26 @@ export function currentPlayer(state: GameState) {
   return state.players[state.currentPlayer]
 }
 
-export function actionNeedsTarget(action: ActionCard) {
+export function actionNeedsTarget(state: Pick<GameState, 'rulesMode'>, action: ActionCard) {
+  if (state.rulesMode === 'duel' && action.title === 'ALLIANCE') return false
   return ['STEAL', 'SWAP', 'PEEK', 'ALLIANCE'].includes(action.title)
+}
+
+export function canPlayActionCard(state: GameState, player: Player, action: ActionCard) {
+  if (action.kind !== 'Standard' || action.title === 'WILD SYMBOL') return false
+  if (state.duelCeasefire && ['STEAL', 'SWAP', 'PEEK', 'ALLIANCE'].includes(action.title)) return false
+  if (!actionNeedsTarget(state, action)) return true
+  if (action.title === 'STEAL') {
+    return state.players.some((target) => target.id !== player.id && target.symbols.length > 0)
+  }
+  if (action.title === 'SWAP') {
+    return player.symbols.length > 0 && state.players.some((target) => target.id !== player.id && target.symbols.length > 0)
+  }
+  if (action.title === 'ALLIANCE') {
+    if (allianceForPlayer(state, player.id)) return false
+    return state.players.some((target) => target.id !== player.id && !allianceForPlayer(state, target.id))
+  }
+  return state.players.some((target) => target.id !== player.id)
 }
 
 export function beginAction(
@@ -389,6 +429,7 @@ export function beginAction(
     !action ||
     action.kind !== 'Standard' ||
     action.title === 'WILD SYMBOL' ||
+    !canPlayActionCard(state, player, action) ||
     !validActionOptions(state, player, action, options)
   ) {
     return state
@@ -431,11 +472,17 @@ export function convertSymbols(state: GameState, playerId: string, cardIds: stri
   if (chosen.length !== 2) return state
   const drawn = drawActions(state, 1)
   if (drawn.cards.length === 0) return state
+  const milestones = state.rulesMode === 'duel'
+    && state.duelCeasefire?.ownerId === playerId
+    && !player.milestones.includes('DUEL_FRIENDLY_TRADE')
+    ? [...player.milestones, 'DUEL_FRIENDLY_TRADE' as const]
+    : player.milestones
   return {
     ...state,
     players: updatePlayer(state, playerId, {
       symbols: player.symbols.filter((card) => !cardIds.includes(card.id)),
       actions: [...player.actions, ...drawn.cards],
+      milestones,
     }),
     actionDeck: drawn.actionDeck,
     actionDiscard: drawn.actionDiscard,
@@ -486,11 +533,18 @@ export function eligibleReactionCards(state: GameState, playerId: string): Actio
 
   const cards = player.actions.filter((card) => card.title === 'WAIT!')
   const targetId = pending.options.targetId
-  const targetable = pending.action && ['STEAL', 'SWAP', 'PEEK'].includes(pending.action.title)
-  if (targetId === playerId && targetable) {
-    cards.push(...player.actions.filter((card) =>
-      card.title === 'PROTECTED' || (card.title === 'REVERSE' && pending.action?.title !== 'SWAP'),
-    ))
+  const actionTitle = pending.action?.title
+  if (state.rulesMode === 'duel' && actionTitle === 'ALLIANCE') {
+    cards.push(...player.actions.filter((card) => card.title === 'PROTECTED'))
+  }
+  const protectedTarget = actionTitle
+    && !(state.rulesMode === 'duel' && actionTitle === 'ALLIANCE')
+    && ['STEAL', 'SWAP', 'PEEK', 'ALLIANCE'].includes(actionTitle)
+  if (targetId === playerId && protectedTarget) {
+    cards.push(...player.actions.filter((card) => card.title === 'PROTECTED'))
+    if (actionTitle === 'STEAL' || actionTitle === 'PEEK') {
+      cards.push(...player.actions.filter((card) => card.title === 'REVERSE'))
+    }
   }
   return cards
 }
@@ -524,7 +578,7 @@ export function passReaction(state: GameState, playerId: string, now = Date.now(
 export function resolvePending(state: GameState, now = Date.now(), force = false): GameState {
   const pending = state.pending
   if (!pending || (!force && now < pending.deadline && eligibleResponderIds(state).length > 0)) return state
-  return pending.kind === 'market' ? resolveMarketEvent(state, pending) : resolveActionEvent(state, pending, now)
+  return pending.kind === 'market' ? resolveMarketEvent(state, pending) : resolveActionEvent(state, pending)
 }
 
 export function canScore(player: Player, pattern: Card) {
@@ -532,21 +586,7 @@ export function canScore(player: Player, pattern: Card) {
 }
 
 export function hasPlayableAction(state: GameState, player = currentPlayer(state)) {
-  return player.actions.some((action) => {
-    if (action.kind !== 'Standard' || action.title === 'WILD SYMBOL') return false
-    if (!actionNeedsTarget(action)) return true
-    if (action.title === 'STEAL') {
-      return state.players.some((target) => target.id !== player.id && target.symbols.length > 0)
-    }
-    if (action.title === 'SWAP') {
-      return player.symbols.length > 0 && state.players.some((target) => target.id !== player.id && target.symbols.length > 0)
-    }
-    if (action.title === 'ALLIANCE') {
-      if (allianceForPlayer(state, player.id)) return false
-      return state.players.some((target) => target.id !== player.id && !allianceForPlayer(state, target.id))
-    }
-    return state.players.some((target) => target.id !== player.id)
-  })
+  return player.actions.some((action) => canPlayActionCard(state, player, action))
 }
 
 export function canConvertSymbols(state: GameState, player = currentPlayer(state)) {
@@ -575,7 +615,7 @@ export function autoAdvanceTurn(state: GameState): GameState {
       next = { ...next, step: 'score', picksRemaining: 0 }
       continue
     }
-    if (next.step === 'score' && !hasScorablePattern(player)) {
+    if (next.step === 'score' && !hasScorablePattern(player) && (player.isBot || next.patternDeck.length === 0)) {
       return endTurn(next)
     }
     break
@@ -606,7 +646,9 @@ export function scorePattern(state: GameState, playerId: string, patternId: stri
     proofs: player.proofs.filter((card) => !payment.proofIds.includes(card.id)),
     patterns: nextPatterns,
     completed: [...player.completed, pattern],
-    milestones: pattern.id === 'P12' ? player.milestones.filter((item) => item !== 'FRIENDLY_TRADE') : player.milestones,
+    milestones: pattern.id === 'P12'
+      ? player.milestones.filter((item) => item !== 'FRIENDLY_TRADE' && item !== 'DUEL_FRIENDLY_TRADE')
+      : player.milestones,
   }
 
   let players = updatePlayer(state, playerId, scoredPlayer)
@@ -635,6 +677,30 @@ export function scorePattern(state: GameState, playerId: string, patternId: stri
     log: addLog(state, logLine),
   }
   next = markEndCondition(next)
+  return endTurn(next)
+}
+
+export function replacePattern(state: GameState, playerId: string, patternId: string): GameState {
+  const player = currentPlayer(state)
+  const pattern = player?.patterns.find((card) => card.id === patternId)
+  const replacement = state.patternDeck[0]
+  if (
+    state.status !== 'playing' ||
+    state.pending ||
+    state.pendingDecision ||
+    state.step !== 'score' ||
+    player?.id !== playerId ||
+    !pattern ||
+    !replacement
+  ) return state
+
+  const patterns = player.patterns.map((card) => card.id === patternId ? replacement : card)
+  const next: GameState = {
+    ...state,
+    players: updatePlayer(state, playerId, { patterns }),
+    patternDeck: [...state.patternDeck.slice(1), pattern],
+    log: addLog(state, `${player.name} replaced ${pattern.title} and ended their turn.`),
+  }
   return endTurn(next)
 }
 
@@ -776,14 +842,19 @@ export function resolveSwapDecision(state: GameState, now = Date.now(), force = 
 export function endTurn(state: GameState): GameState {
   if (state.pending || state.pendingDecision || state.status !== 'playing') return state
   const endingPlayer = currentPlayer(state)
+  const duel = state.rulesMode === 'duel'
   const nextIndex = (state.currentPlayer + 1) % state.players.length
   const roundEnded = nextIndex === state.firstMove
-  const nextFirstMove = roundEnded ? (state.firstMove + 1) % state.players.length : state.firstMove
+  const nextFirstMove = roundEnded && !duel ? (state.firstMove + 1) % state.players.length : state.firstMove
   const actualNextIndex = roundEnded ? nextFirstMove : nextIndex
   const nextPlayer = state.players[actualNextIndex]
   const peekViews = state.peekViews.filter((view) => view.viewerId !== endingPlayer.id)
   let next = removeAlliances(state, (alliance) => alliance.ownerId === nextPlayer.id)
-  next = { ...next, peekViews }
+  const duelCeasefire = state.duelCeasefire?.ownerId === endingPlayer.id
+    && state.round > state.duelCeasefire.startedRound
+    ? null
+    : state.duelCeasefire
+  next = { ...next, peekViews, duelCeasefire }
   const roundLimitReached = roundEnded && state.roundLimit !== null && state.round >= state.roundLimit
 
   if (roundEnded && (state.endTriggered || roundLimitReached)) {
@@ -794,6 +865,7 @@ export function endTurn(state: GameState): GameState {
     return {
       ...next,
       status: 'finished',
+      duelCeasefire: null,
       endTriggered: true,
       endReason,
       winnerIds,
@@ -824,7 +896,9 @@ export function endTurn(state: GameState): GameState {
       firstMove: nextFirstMove,
       currentPlayer: nextFirstMove,
       round: state.round + 1,
-      log: addLog(state, `Round ${state.round} ended. The First Move Token passed and everyone drew 1 Action.`),
+      log: addLog(state, duel
+        ? `Round ${state.round} ended. Both Duel players drew 1 Action.`
+        : `Round ${state.round} ended. The First Move Token passed and everyone drew 1 Action.`),
     }
   }
   return next
@@ -848,7 +922,7 @@ export function calculateWinners(players: Player[]) {
     .map((player) => player.id)
 }
 
-function resolveActionEvent(state: GameState, pending: PendingEvent, now: number): GameState {
+function resolveActionEvent(state: GameState, pending: PendingEvent): GameState {
   const action = pending.action
   if (!action) return { ...state, pending: null, step: 'convert' }
   const active = resolveStack(pending)
@@ -860,7 +934,7 @@ function resolveActionEvent(state: GameState, pending: PendingEvent, now: number
   let succeeded = false
   let effectLog = blocked ? `${action.title} was cancelled.` : ''
   if (!blocked) {
-    const resolved = applyActionEffect(next, pending, reversed, now)
+    const resolved = applyActionEffect(next, pending, reversed)
     next = resolved.state
     succeeded = resolved.succeeded
     effectLog = resolved.log
@@ -917,7 +991,7 @@ function resolveMarketEvent(state: GameState, pending: PendingEvent): GameState 
   return markEndCondition(next)
 }
 
-function applyActionEffect(state: GameState, pending: PendingEvent, reversed: boolean, now: number) {
+function applyActionEffect(state: GameState, pending: PendingEvent, reversed: boolean) {
   const action = pending.action!
   const actor = state.players.find((player) => player.id === pending.actorId)!
   const target = state.players.find((player) => player.id === pending.options.targetId)
@@ -928,6 +1002,23 @@ function applyActionEffect(state: GameState, pending: PendingEvent, reversed: bo
   }
   if (action.title === 'DOUBLE PICK') {
     return { state: { ...state, picksRemaining: 2 }, succeeded: true, log: `${actor.name} may take 2 Market Symbols.` }
+  }
+  if (action.title === 'ALLIANCE' && state.rulesMode === 'duel') {
+    if (state.duelCeasefire) {
+      return { state, succeeded: false, log: 'ALLIANCE could not begin during an active Ceasefire.' }
+    }
+    const drawn = drawActions(state, 1)
+    return {
+      state: {
+        ...state,
+        players: updatePlayer(state, actor.id, { actions: [...actor.actions, ...drawn.cards] }),
+        actionDeck: drawn.actionDeck,
+        actionDiscard: drawn.actionDiscard,
+        duelCeasefire: { ownerId: actor.id, startedRound: state.round },
+      },
+      succeeded: true,
+      log: `${actor.name} began a Ceasefire through the end of their next turn and drew 1 Action.`,
+    }
   }
   if (!target) return { state, succeeded: false, log: `${action.title} had no valid target.` }
 
@@ -946,26 +1037,23 @@ function applyActionEffect(state: GameState, pending: PendingEvent, reversed: bo
 
   if (action.title === 'SWAP') {
     const actorCard = actor.symbols.find((card) => card.id === pending.options.actorSymbolId)
-    if (!actorCard || target.symbols.length === 0) {
-      return { state, succeeded: false, log: 'The SWAP offer was no longer available.' }
+    const targetCard = target.symbols.find((card) => card.id === pending.options.targetSymbolId)
+    if (!actorCard || !targetCard) {
+      return { state, succeeded: false, log: 'The selected SWAP Symbols were no longer available.' }
     }
-    const pendingDecision: SwapDecision = {
-      id: crypto.randomUUID(),
-      kind: 'swap',
-      actorId: actor.id,
-      targetId: target.id,
-      action,
-      offeredCard: actorCard,
-      deadline: now + SWAP_DECISION_MS,
-    }
+    const players = state.players.map((player) => {
+      if (player.id === actor.id) {
+        return { ...player, symbols: [...player.symbols.filter((card) => card.id !== actorCard.id), targetCard] }
+      }
+      if (player.id === target.id) {
+        return { ...player, symbols: [...player.symbols.filter((card) => card.id !== targetCard.id), actorCard] }
+      }
+      return player
+    })
     return {
-      state: {
-        ...state,
-        players: updatePlayer(state, actor.id, { symbols: actor.symbols.filter((card) => card.id !== actorCard.id) }),
-        pendingDecision,
-      },
+      state: { ...state, players },
       succeeded: true,
-      log: `${actor.name} offered ${actorCard.title}. ${target.name} must choose the return Symbol.`,
+      log: `${actor.name} and ${target.name} completed a blind SWAP.`,
     }
   }
 
@@ -1053,12 +1141,14 @@ function eligibleResponderIds(state: GameState) {
 }
 
 function validActionOptions(state: GameState, actor: Player, action: ActionCard, options: ActionOptions) {
-  if (!actionNeedsTarget(action)) return true
+  if (state.duelCeasefire && ['STEAL', 'SWAP', 'PEEK', 'ALLIANCE'].includes(action.title)) return false
+  if (!actionNeedsTarget(state, action)) return true
   const target = state.players.find((player) => player.id === options.targetId && player.id !== actor.id)
   if (!target) return false
   if (action.title === 'STEAL') return target.symbols.length > 0
   if (action.title === 'SWAP') {
-    return actor.symbols.some((card) => card.id === options.actorSymbolId) && target.symbols.length > 0
+    return actor.symbols.some((card) => card.id === options.actorSymbolId) &&
+      target.symbols.some((card) => card.id === options.targetSymbolId)
   }
   if (action.title === 'ALLIANCE') {
     return !state.alliances.some((alliance) => allianceHasPlayer(alliance, actor.id) || allianceHasPlayer(alliance, target.id))
@@ -1106,6 +1196,10 @@ function patternPayment(player: Player, pattern: PatternCard): PatternPayment | 
     const symbolPart = symbolPayment(player, symbols.map((symbol) => targetCounts([[symbol, 3]])))
     const proof = player.proofs[0]
     return symbolPart && proof ? { ...symbolPart, proofIds: [proof.id] } : null
+  }
+  if (pattern.id === 'P12' && player.milestones.includes('DUEL_FRIENDLY_TRADE')) {
+    const proof = titleProof('ALLIANCE')
+    return proof ? { ...noSymbols, proofIds: [proof.id] } : null
   }
   if (pattern.id === 'P12') return player.milestones.includes('FRIENDLY_TRADE') ? noSymbols : null
   return null
@@ -1258,12 +1352,20 @@ function removeAlliances(state: GameState, shouldRemove: (alliance: Alliance) =>
 export function normalizeGameState(input: GameState): GameState {
   const source = input as GameState & {
     roundLimit?: unknown
+    rulesMode?: unknown
+    duelCeasefire?: Partial<DuelCeasefire> | null
     pendingDecision?: unknown
     alliances?: Array<Alliance & { proposal?: Partial<TradeProposal> & { giveCardId?: string } }>
     peekViews?: Array<Partial<PeekView>>
   }
   const roundLimit = source.roundLimit === 6 || source.roundLimit === 8 || source.roundLimit === 10
     ? source.roundLimit
+    : null
+  const rulesMode: RulesMode = source.rulesMode === 'duel' ? 'duel' : 'classic'
+  const duelCeasefire = rulesMode === 'duel'
+    && typeof source.duelCeasefire?.ownerId === 'string'
+    && typeof source.duelCeasefire?.startedRound === 'number'
+    ? source.duelCeasefire as DuelCeasefire
     : null
   const alliances = (source.alliances ?? []).map((alliance) => {
     const proposal = alliance.proposal
@@ -1294,6 +1396,8 @@ export function normalizeGameState(input: GameState): GameState {
     ...input,
     players: (input.players ?? []).map((player) => ({ ...player, milestones: player.milestones ?? [] })),
     roundLimit,
+    rulesMode,
+    duelCeasefire,
     pendingDecision,
     alliances,
     peekViews,
